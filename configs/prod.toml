@@ -1,0 +1,16 @@
+[app]
+env = "prod"
+log_level = "info"
+
+[database]
+max_open_conns = 100
+max_idle_conns = 25
+
+[outbox]
+poll_interval_ms = 250
+batch_size = 200
+
+[auth]
+require_auth = true
+# MUST be injected via PAYMENTS_AUTH__JWT_SECRET in production
+jwt_secret = ""

@@ -1,0 +1,125 @@
+syntax = "proto3";
+
+package payments.v1;
+
+option go_package = "github.com/ndhaka007/payments/gen/payments/v1;paymentsv1";
+
+// PaymentsService is the primary gRPC API for the Double-Entry Ledger & Payments Orchestrator.
+// Mutating RPCs require `idempotency-key` and `authorization: Bearer <jwt>` in gRPC metadata.
+service PaymentsService {
+  rpc CreateAccount(CreateAccountRequest) returns (AccountResponse);
+  rpc Deposit(DepositRequest) returns (JournalEntryResponse);
+  rpc GetBalance(GetBalanceRequest) returns (BalanceResponse);
+  rpc CreatePayment(CreatePaymentRequest) returns (PaymentResponse);
+  rpc GetPayment(GetPaymentRequest) returns (PaymentResponse);
+  rpc ListRails(ListRailsRequest) returns (ListRailsResponse);
+}
+
+message CreateAccountRequest {
+  string code = 1;
+  string asset_code = 2;
+  string account_type = 3; // ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE
+  bool allow_overdraft = 4;
+}
+
+message AccountResponse {
+  string id = 1; // VARCHAR(14)
+  string tenant_id = 2;
+  string code = 3;
+  string asset_code = 4;
+  string account_type = 5;
+  string normal_balance = 6;
+  string status = 7;
+}
+
+message DepositRequest {
+  string account_id = 1; // VARCHAR(14)
+  string amount = 2;     // Exact integer string in minor units
+  string asset = 3;
+}
+
+message JournalEntryResponse {
+  string id = 1; // VARCHAR(14)
+  string reference_type = 2;
+  string reference_id = 3;
+  string description = 4;
+  int32 postings_count = 5;
+}
+
+message GetBalanceRequest {
+  string account_id = 1;
+}
+
+message BalanceResponse {
+  string account_id = 1;
+  string asset_code = 2;
+  string posted_balance = 3; // Exact integer string in minor units
+  int64 version = 4;
+}
+
+message Destination {
+  string type = 1; // ACH | IBAN | UPI | WALLET_EVM | WALLET_SOL
+  string account_number = 2;
+  string routing_number = 3;
+  string iban = 4;
+  string wallet_address = 5;
+  string beneficiary_name = 6;
+}
+
+message CreatePaymentRequest {
+  string source_account_id = 1;
+  string source_asset = 2;
+  string source_amount = 3; // Minor units integer string
+  string dest_asset = 4;
+  string dest_amount = 5;   // Minor units integer string
+  string preferred_rail_id = 6;
+  Destination destination = 7;
+  string quote_id = 8;
+}
+
+message GetPaymentRequest {
+  string payment_id = 1;
+}
+
+message PaymentLeg {
+  string id = 1;
+  int32 leg_index = 2;
+  string leg_type = 3;
+  string rail_id = 4;
+  string external_ref = 5;
+  string rail_tx_id = 6;
+  string asset_code = 7;
+  string amount = 8;
+  string status = 9;
+  string failure_code = 10;
+}
+
+message PaymentResponse {
+  string id = 1;
+  string tenant_id = 2;
+  string source_account_id = 3;
+  string source_asset = 4;
+  string source_amount = 5;
+  string dest_asset = 6;
+  string dest_amount = 7;
+  string dest_rail_id = 8;
+  string status = 9;
+  string failure_reason = 10;
+  repeated PaymentLeg legs = 11;
+}
+
+message ListRailsRequest {}
+
+message RailCapability {
+  string rail_id = 1;
+  string rail_type = 2;
+  repeated string supported_assets = 3;
+  bool supports_payin = 4;
+  bool supports_payout = 5;
+  bool supports_hosted_redirect = 6;
+  string settlement_model = 7;
+}
+
+message ListRailsResponse {
+  repeated RailCapability rails = 1;
+}

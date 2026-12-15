@@ -1,0 +1,145 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ndhaka007/payments/configs"
+	"github.com/ndhaka007/payments/internal/api"
+	"github.com/ndhaka007/payments/internal/auth"
+	"github.com/ndhaka007/payments/internal/grpcserver"
+	"github.com/ndhaka007/payments/internal/idempotency"
+	"github.com/ndhaka007/payments/internal/ledger"
+	"github.com/ndhaka007/payments/internal/outbox"
+	"github.com/ndhaka007/payments/internal/payment"
+	"github.com/ndhaka007/payments/internal/rail"
+	"github.com/ndhaka007/payments/internal/store"
+	"github.com/ndhaka007/payments/pkg/logger"
+	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+)
+
+func main() {
+	configDir := flag.String("config-dir", "configs", "directory containing TOML config files")
+	flag.Parse()
+
+	cfg, err := configs.Load(*configDir)
+	if err != nil {
+		panic("server: load config: " + err.Error())
+	}
+
+	log := logger.Init(cfg.App.Env, cfg.App.LogLevel)
+	defer logger.Sync()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 1. GORM / PostgreSQL
+	db, err := store.OpenGORM(cfg.Database)
+	if err != nil {
+		log.Fatal("failed to connect to postgres", zap.Error(err))
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		log.Fatal("failed to unwrap sql.DB", zap.Error(err))
+	}
+	defer func() { _ = sqlDB.Close() }()
+	log.Info("connected to PostgreSQL via GORM", zap.String("env", cfg.App.Env))
+
+	// 2. Redis (Fast-path distributed idempotency locks)
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     cfg.Redis.Addr,
+		Password: cfg.Redis.Password,
+		DB:       cfg.Redis.DB,
+	})
+	defer func() { _ = rdb.Close() }()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		log.Warn("redis ping failed; idempotency will degrade gracefully to postgres", zap.Error(err))
+	} else {
+		log.Info("connected to Redis", zap.String("addr", cfg.Redis.Addr))
+	}
+
+	// 3. Register Rail Factories & Pluggable Bank + Stablecoin Rails (Factory + Singleton Registry)
+	registry := rail.GlobalRegistry()
+	registry.RegisterFactory(rail.RailTypeBankAPI, rail.NewMockBankAdapter)
+	registry.RegisterFactory(rail.RailTypeBankHostedPage, rail.NewMockBankAdapter)
+	registry.RegisterFactory(rail.RailTypeStablecoin, rail.NewMockStablecoinAdapter)
+
+	defaultRails := []rail.AdapterConfig{
+		{RailID: "bank_ach_primary", RailType: rail.RailTypeBankAPI, Assets: []string{"USD"}, Priority: 10},
+		{RailID: "bank_ach_backup", RailType: rail.RailTypeBankAPI, Assets: []string{"USD"}, Priority: 5},
+		{RailID: "bank_hosted_eu_sepa", RailType: rail.RailTypeBankHostedPage, Assets: []string{"EUR", "INR"}, Priority: 10},
+		{RailID: "stable_usdc_base", RailType: rail.RailTypeStablecoin, Assets: []string{"USDC_BASE"}, Priority: 10},
+		{RailID: "stable_usdc_sol", RailType: rail.RailTypeStablecoin, Assets: []string{"USDC_SOL"}, Priority: 8},
+	}
+	for _, rc := range defaultRails {
+		if _, err := registry.BuildAndRegister(rc); err != nil {
+			log.Fatal("failed to register rail", zap.String("rail_id", rc.RailID), zap.Error(err))
+		}
+	}
+
+	// 4. Core Domain Wiring
+	txMgr := store.NewGormTxManager(db)
+	ledgerSvc := ledger.NewService(ledger.NewGormRepository(db), txMgr)
+	smartRouter := rail.NewSmartRouter(registry)
+	outboxWriter := outbox.NewGormWriter(db)
+	payRepo := payment.NewGormRepository(db)
+	orchestrator := payment.NewOrchestrator(payRepo, ledgerSvc, smartRouter, outboxWriter, txMgr)
+	idemStore := idempotency.NewHybridStore(db, rdb)
+	jwtMgr := auth.NewJWTManager(cfg.Auth.JWTIssuer, cfg.Auth.JWTSecret, time.Duration(cfg.Auth.JWTTTLMinutes)*time.Minute)
+
+	// 5. Build gRPC Server (:9090) & HTTP/JSON Gateway (:8080)
+	grpcSvc := grpcserver.NewServer(ledgerSvc, orchestrator, registry)
+	grpcSrv := grpcserver.NewGRPCServer(grpcSvc, jwtMgr, cfg.Auth.RequireAuth, idemStore, cfg.IdempotencyTTL())
+
+	httpHandlers := api.NewHandlers(ledgerSvc, orchestrator, payRepo, registry)
+	httpRouter := api.NewRouter(httpHandlers, jwtMgr, cfg.Auth.RequireAuth, idemStore, cfg.IdempotencyTTL())
+	httpSrv := &http.Server{
+		Addr:              cfg.Server.HTTPAddr,
+		Handler:           httpRouter,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// 6. Run gRPC + HTTP concurrently with coordinated graceful shutdown via errgroup
+	g, gCtx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		lis, err := net.Listen("tcp", cfg.Server.GRPCAddr)
+		if err != nil {
+			return err
+		}
+		log.Info("gRPC server listening", zap.String("addr", cfg.Server.GRPCAddr))
+		return grpcSrv.Serve(lis)
+	})
+
+	g.Go(func() error {
+		log.Info("HTTP gateway listening", zap.String("addr", cfg.Server.HTTPAddr))
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		<-gCtx.Done()
+		log.Info("graceful shutdown initiated")
+		grpcSrv.GracefulStop()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout())
+		defer cancel()
+		return httpSrv.Shutdown(shutdownCtx)
+	})
+
+	if err := g.Wait(); err != nil {
+		log.Error("server exited with error", zap.Error(err))
+		os.Exit(1)
+	}
+	log.Info("server stopped cleanly")
+}

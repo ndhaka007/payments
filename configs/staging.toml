@@ -1,0 +1,11 @@
+[app]
+env = "staging"
+log_level = "info"
+
+[database]
+max_open_conns = 50
+max_idle_conns = 20
+
+[outbox]
+poll_interval_ms = 500
+batch_size = 100

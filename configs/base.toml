@@ -1,0 +1,39 @@
+# Base defaults shared across all environments.
+# Overridden by configs/<APP_ENV>.toml and then by PAYMENTS_* environment variables.
+
+[app]
+env = "local"
+log_level = "info"
+
+[server]
+grpc_addr = ":9090"
+http_addr = ":8080"
+shutdown_timeout_sec = 10
+
+[database]
+dsn = "postgres://payments:payments_secret@localhost:5432/payments?sslmode=disable"
+max_open_conns = 25
+max_idle_conns = 10
+conn_max_lifetime_min = 30
+
+[redis]
+addr = "localhost:6379"
+password = ""
+db = 0
+
+[kafka]
+brokers = ["localhost:9092"]
+topic = "payments.events"
+
+[outbox]
+poll_interval_ms = 1000
+batch_size = 50
+
+[idempotency]
+ttl_hours = 24
+
+[auth]
+jwt_issuer = "payments-platform"
+jwt_secret = "dev-only-change-me-in-prod"
+jwt_ttl_minutes = 60
+require_auth = true

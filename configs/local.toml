@@ -1,0 +1,7 @@
+[app]
+env = "local"
+log_level = "debug"
+
+[auth]
+# Keep true to enforce JWT locally (use `make token` to mint a dev JWT)
+require_auth = true
