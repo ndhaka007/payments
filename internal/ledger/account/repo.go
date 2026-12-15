@@ -22,6 +22,7 @@ type Repository interface {
 	GetByCode(ctx context.Context, tenantID, code string) (Entity, error)
 	GetBalance(ctx context.Context, accountID string) (Balance, error)
 	GetTotalBalanceByPrefix(ctx context.Context, tenantID, codePrefix string) (*big.Int, error)
+	ListByPrefix(ctx context.Context, tenantID, codePrefix string) ([]Entity, error)
 	LockForUpdate(ctx context.Context, sortedAccountIDs []string) (map[string]Entity, map[string]Balance, error)
 	UpdateBalance(ctx context.Context, accountID string, newPosted *big.Int) error
 }
@@ -107,6 +108,15 @@ func (r *Repo) GetTotalBalanceByPrefix(ctx context.Context, tenantID, codePrefix
 		return big.NewInt(0), nil
 	}
 	return v, nil
+}
+
+func (r *Repo) ListByPrefix(ctx context.Context, tenantID, codePrefix string) ([]Entity, error) {
+	var out []Entity
+	err := store.DB(ctx, r.db).
+		Where("tenant_id = ? AND code LIKE ?", tenantID, codePrefix+"%").
+		Order("id ASC").
+		Find(&out).Error
+	return out, err
 }
 
 func (r *Repo) LockForUpdate(ctx context.Context, sortedAccountIDs []string) (map[string]Entity, map[string]Balance, error) {

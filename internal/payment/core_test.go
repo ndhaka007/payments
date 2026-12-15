@@ -196,6 +196,17 @@ func (m *memAccRepo) GetTotalBalanceByPrefix(_ context.Context, tenantID, prefix
 	}
 	return sum, nil
 }
+func (m *memAccRepo) ListByPrefix(_ context.Context, tenantID, prefix string) ([]account.Entity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []account.Entity
+	for _, a := range m.accs {
+		if a.TenantID == tenantID && len(a.Code) >= len(prefix) && a.Code[:len(prefix)] == prefix {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
 func (m *memAccRepo) LockForUpdate(_ context.Context, ids []string) (map[string]account.Entity, map[string]account.Balance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -248,6 +259,17 @@ func (m *memJournalRepo) FindByIdempotencyKey(_ context.Context, tenantID, key s
 	if eid, ok := m.byIdem[tenantID+":"+key]; ok {
 		e := m.entries[eid]
 		return &e, nil
+	}
+	return nil, nil
+}
+func (m *memJournalRepo) FindByPaymentAndType(_ context.Context, paymentID, refType string) (*journal.Entity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.entries {
+		if e.PaymentID != nil && *e.PaymentID == paymentID && e.ReferenceType == refType {
+			cp := e
+			return &cp, nil
+		}
 	}
 	return nil, nil
 }
@@ -354,5 +376,34 @@ func TestPaymentFailoverCompensationAndCrossBorder(t *testing.T) {
 	balFinal, _ := lCore.Accounts.GetBalance(ctx, userAcc.ID)
 	if balFinal.PostedBalance.Int64() != 35000 {
 		t.Fatalf("expected final balance 35000, got %s", balFinal.PostedBalance.String())
+	}
+
+	// 4. Refund completed USD payment -> reverses settlement + reserve, restores $100.00!
+	refRes, err := pCore.Refund(ctx, tenant, res.Payment.ID, "ref-1", "customer requested refund")
+	if err != nil || refRes.Payment.Status != payments.StatusReversed {
+		t.Fatalf("expected REVERSED after refund, got %+v (err=%v)", refRes, err)
+	}
+	balAfterRefund, _ := lCore.Accounts.GetBalance(ctx, userAcc.ID)
+	if balAfterRefund.PostedBalance.Int64() != 45000 {
+		t.Fatalf("expected balance 45000 after $100 refund, got %s", balAfterRefund.PostedBalance.String())
+	}
+
+	// 5. Inbound Pay-In (Hosted Bank Page) -> Webhook PAYIN_CONFIRMED credits user!
+	backupBank.SetDown(false)
+	payin, err := pCore.CreatePayin(ctx, payment.PayinInput{
+		TenantID: tenant, IdempotencyKey: "payin-1", DestinationAccountID: userAcc.ID,
+		Asset: "USD", Amount: "20000",
+	})
+	if err != nil || payin.Status != payments.StatusAwaitingCustomerAction || payin.Instructions.RedirectURL == "" {
+		t.Fatalf("expected AWAITING_CUSTOMER_ACTION with RedirectURL, got %+v (err=%v)", payin, err)
+	}
+	if err := pCore.HandleRailEvent(ctx, rail.Event{
+		RailID: payin.RailID, ExternalRef: payin.Instructions.ReferenceCode, RailTxID: "bnk_in_999", Type: "PAYIN_CONFIRMED",
+	}); err != nil {
+		t.Fatalf("PAYIN_CONFIRMED webhook failed: %v", err)
+	}
+	balAfterPayin, _ := lCore.Accounts.GetBalance(ctx, userAcc.ID)
+	if balAfterPayin.PostedBalance.Int64() != 65000 {
+		t.Fatalf("expected balance 65000 after $200 payin, got %s", balAfterPayin.PostedBalance.String())
 	}
 }

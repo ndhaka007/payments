@@ -9,7 +9,33 @@ import "common/v1/money.proto";
 // PaymentService orchestrates domestic banking, stablecoin, and cross-border payments.
 service PaymentService {
   rpc CreatePayment(CreatePaymentRequest) returns (PaymentResponse);
+  rpc CreatePayin(CreatePayinRequest) returns (PayinResponse);
+  rpc RefundPayment(RefundPaymentRequest) returns (PaymentResponse);
   rpc GetPayment(GetPaymentRequest) returns (PaymentResponse);
+}
+
+message CreatePayinRequest {
+  string destination_account_id = 1; // VARCHAR(14) user account to credit on confirmation
+  common.v1.Money money = 2;
+  string preferred_rail_id = 3;
+  bool require_hosted_page = 4; // True for Hosted Bank Page / Open Banking / UPI redirect
+  string return_url = 5;
+}
+
+message PayinResponse {
+  string payment_id = 1;
+  string status = 2;
+  string rail_id = 3;
+  string instruction_type = 4; // HOSTED_REDIRECT | BANK_TRANSFER | ONCHAIN_DEPOSIT
+  string redirect_url = 5;
+  string deposit_address = 6;
+  string reference_code = 7;
+  string expires_at_rfc3339 = 8;
+}
+
+message RefundPaymentRequest {
+  string payment_id = 1; // VARCHAR(14)
+  string reason = 2;
 }
 
 message CreatePaymentRequest {

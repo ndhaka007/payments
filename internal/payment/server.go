@@ -3,9 +3,11 @@ package payment
 import (
 	"context"
 	"errors"
+	"time"
 
 	paymentv1 "github.com/ndhaka007/payments/gen/payment/v1"
 	"github.com/ndhaka007/payments/internal/auth"
+	"github.com/ndhaka007/payments/internal/compliance"
 	"github.com/ndhaka007/payments/internal/ledger/account"
 	"github.com/ndhaka007/payments/internal/payment/payments"
 	"github.com/ndhaka007/payments/internal/rail"
@@ -69,6 +71,43 @@ func (s *Server) CreatePayment(ctx context.Context, req *paymentv1.CreatePayment
 	return toProtoPayment(details), nil
 }
 
+func (s *Server) CreatePayin(ctx context.Context, req *paymentv1.CreatePayinRequest) (*paymentv1.PayinResponse, error) {
+	if req.GetMoney() == nil {
+		return nil, status.Error(codes.InvalidArgument, "money is required")
+	}
+	res, err := s.core.CreatePayin(ctx, PayinInput{
+		TenantID:             auth.TenantIDFromContext(ctx),
+		IdempotencyKey:       idempotencyKeyFromMD(ctx),
+		DestinationAccountID: req.GetDestinationAccountId(),
+		Asset:                req.GetMoney().GetAsset(),
+		Amount:               req.GetMoney().GetAmount(),
+		PreferredRailID:      req.GetPreferredRailId(),
+		RequireHostedPage:    req.GetRequireHostedPage(),
+		ReturnURL:            req.GetReturnUrl(),
+	})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return &paymentv1.PayinResponse{
+		PaymentId:        res.PaymentID,
+		Status:           string(res.Status),
+		RailId:           res.RailID,
+		InstructionType:  res.Instructions.Type,
+		RedirectUrl:      res.Instructions.RedirectURL,
+		DepositAddress:   res.Instructions.DepositAddress,
+		ReferenceCode:    res.Instructions.ReferenceCode,
+		ExpiresAtRfc3339: res.Instructions.ExpiresAt.UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func (s *Server) RefundPayment(ctx context.Context, req *paymentv1.RefundPaymentRequest) (*paymentv1.PaymentResponse, error) {
+	details, err := s.core.Refund(ctx, auth.TenantIDFromContext(ctx), req.GetPaymentId(), idempotencyKeyFromMD(ctx), req.GetReason())
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return toProtoPayment(details), nil
+}
+
 func (s *Server) GetPayment(ctx context.Context, req *paymentv1.GetPaymentRequest) (*paymentv1.PaymentResponse, error) {
 	details, err := s.core.Get(ctx, req.GetPaymentId())
 	if err != nil {
@@ -113,6 +152,8 @@ func mapError(err error) error {
 	switch {
 	case errors.Is(err, payments.ErrNotFound), errors.Is(err, account.ErrNotFound):
 		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, compliance.ErrDenied):
+		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, account.ErrInsufficientFunds):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, payments.ErrOptimisticLockFail):

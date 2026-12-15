@@ -5,3 +5,7 @@ log_level = "debug"
 [auth]
 # Keep true to enforce JWT locally (use `make token` to mint a dev JWT)
 require_auth = true
+
+[rate_limit]
+# High limit in local env so load testing doesn't trip the per-tenant limiter
+requests_per_minute = 100000

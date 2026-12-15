@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ndhaka007/payments/internal/auth"
+	"github.com/ndhaka007/payments/internal/compliance"
 	"github.com/ndhaka007/payments/internal/config"
 	"github.com/ndhaka007/payments/internal/grpcserver"
 	"github.com/ndhaka007/payments/internal/health"
@@ -125,6 +127,14 @@ func main() {
 		outbox.NewGormWriter(db),
 		txMgr,
 	)
+	paymentCore.SetCompliance(compliance.NewPipeline(
+		compliance.NewSanctionsRule(nil, []string{"OFAC Blocked"}),
+		compliance.NewAmountLimitRule(
+			map[string]*big.Int{"USD": big.NewInt(1_000_000)},  // > $10,000 -> REVIEW
+			map[string]*big.Int{"USD": big.NewInt(10_000_000)}, // > $100,000 -> DENY
+		),
+		compliance.NewVelocityRule(rdb, 60),
+	))
 
 	idemStore := idempotency.NewHybridStore(db, rdb)
 	jwtMgr := auth.NewJWTManager(cfg.Auth.JWTIssuer, cfg.Auth.JWTSecret, time.Duration(cfg.Auth.JWTTTLMinutes)*time.Minute)

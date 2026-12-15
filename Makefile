@@ -38,5 +38,8 @@ build:
 token:
 	go run ./cmd/tokengen
 
+perf:
+	go run ./testing/perf
+
 tidy:
 	go mod tidy

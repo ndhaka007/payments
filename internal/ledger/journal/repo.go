@@ -16,6 +16,7 @@ type Repository interface {
 	Create(ctx context.Context, entry Entity) error
 	GetByID(ctx context.Context, entryID string) (*Entity, error)
 	FindByIdempotencyKey(ctx context.Context, tenantID, key string) (*Entity, error)
+	FindByPaymentAndType(ctx context.Context, paymentID, referenceType string) (*Entity, error)
 }
 
 type Repo struct {
@@ -51,6 +52,19 @@ func (r *Repo) FindByIdempotencyKey(ctx context.Context, tenantID, key string) (
 	db := store.DB(ctx, r.db)
 	var entry Entity
 	err := db.Where("tenant_id = ? AND idempotency_key = ?", tenantID, key).First(&entry).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}
+
+func (r *Repo) FindByPaymentAndType(ctx context.Context, paymentID, referenceType string) (*Entity, error) {
+	db := store.DB(ctx, r.db)
+	var entry Entity
+	err := db.Where("payment_id = ? AND reference_type = ?", paymentID, referenceType).Order("posted_at DESC").First(&entry).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}

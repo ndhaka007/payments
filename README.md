@@ -31,9 +31,12 @@ This platform decouples **core accounting** from **external money movement**:
 - **Double-Payout-Safe Failover:** Auto-fails over immediately on definitive pre-execution errors (`503`/`429`), compensates on business rejections, and escalates ambiguous `504`/network timeouts to `STATUS_UNKNOWN` for safe background polling (`PollUnknownLegs`).
 - **Pre-Wired Sandbox Rails:** Primary & backup US Bank ACH rails, EU/IN Hosted Bank Page rail, and `USDC_BASE` / `USDC_SOL` stablecoin rails.
 
-### Cross-Border FX & Async Lifecycle
-- **FX Quote Engine (`QuoteService`):** Locks TTL-bound exchange rates and platform fees (bps) with single-use atomic consumption.
-- **Async Webhook Settlement:** Deduplicated via `inbox_events`, automatically advancing pending payments to `COMPLETED` or running compensation rollback on failure.
+### Cross-Border FX, Compliance & Full Payment Lifecycle
+- **Pre-Flight Compliance Pipeline (`internal/compliance/`):** Pluggable Chain of Responsibility (`SanctionsRule`, `AmountLimitRule` with `REVIEW` + `DENY` thresholds, Redis `VelocityRule`) evaluated before locking funds.
+- **FX Quote Engine (`QuoteService`):** Locks TTL-bound exchange rates and platform fees (bps) with single-use atomic consumption, enforced in `payment.Core.Execute` with explicit `fees:revenue` double-entry postings.
+- **Inbound Pay-Ins & Refunds:** `CreatePayin` (Hosted Bank Page `RedirectURL` & Stablecoin deposit address → `AWAITING_CUSTOMER_ACTION` → settled via `PAYIN_CONFIRMED` webhook) and `RefundPayment` (immutable reversing journal entries → `REVERSED`).
+- **Async Webhook Settlement & Outbound Merchant Notifier:** Inbound webhooks are HMAC-verified and inbox-deduplicated; outbound `payment.*` Kafka events are consumed by `internal/notifier/` and delivered as HMAC-SHA256 signed HTTP callbacks with retries + Kafka DLQ (`payments.events.dlq`).
+- **Hot-Account Shard Sweeper:** `ledger.Core.SweepShardsToMaster` periodically consolidates striped `shard_00..07` balances into `:master` in one atomic balanced journal entry.
 
 ### Production Reliability, Security & Observability
 - **Defense-in-Depth Idempotency:** Redis fast-path distributed locks + PostgreSQL durable replay store with SHA-256 payload mismatch detection and **transparent protobuf replay** on gRPC retries.
@@ -117,9 +120,26 @@ go test -v -tags=integration ./internal/ledger/...
 make mocks
 make lint
 
-# Build all 3 production binaries locally (bin/payments-{server,worker,migrate})
+# Run multi-profile live gRPC performance benchmarks (writes timestamped report to testing/perf/)
+make perf
+
+# Build all 4 binaries locally (bin/payments-{server,worker,migrate})
 make build
 
 # Tear down Docker stack & volumes
 make down
 ```
+
+---
+
+## Measured Single-Node Performance
+
+Measured on **1 `payments-server` container + 1 PostgreSQL 16 + Redis 7 + Kafka** via `make perf` ([full report](testing/perf/2026-12-16-015215-perf-result.md)):
+
+| Load Profile | Concurrent Clients | Measured Throughput | p50 | p95 | Errors |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`GetBalance` (O(1) Reads)** | 128 | **18,313 RPS** | 6.1 ms | 15.1 ms | 0 |
+| **`Idempotency Replay Storm` (Same Key)** | 64 | **13,440 RPS** | 3.4 ms | 12.2 ms | 0 |
+| **`Mixed Workload` (70% Read / 20% Domestic / 10% Cross-Border)** | 64 | **3,368 RPS** | 6.4 ms | 67.4 ms | 0 |
+| **`CreatePayment` Domestic USD (8-Shard Striped)** | 128 | **1,481 TPS** | 82.5 ms | 123.4 ms | 0 |
+| **`Cross-Border` (`CreateQuote` + `CreatePayment` USD→USDC)** | 32 | **939 flows/s** *(1,878 RPC/s)* | 31.2 ms | 53.9 ms | 0 |

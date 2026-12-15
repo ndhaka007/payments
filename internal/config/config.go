@@ -31,6 +31,7 @@ type Config struct {
 	Idempotency IdempotencyConfig `koanf:"idempotency"`
 	Auth        AuthConfig        `koanf:"auth"`
 	RateLimit   RateLimitConfig   `koanf:"rate_limit"`
+	Notifier    NotifierConfig    `koanf:"notifier"`
 }
 
 type AppConfig struct {
@@ -88,6 +89,12 @@ type AuthConfig struct {
 
 type RateLimitConfig struct {
 	RequestsPerMinute int `koanf:"requests_per_minute"`
+}
+
+type NotifierConfig struct {
+	MerchantWebhookURL string `koanf:"merchant_webhook_url"`
+	DLQTopic           string `koanf:"dlq_topic"`
+	MaxRetries         int    `koanf:"max_retries"`
 }
 
 func (c Config) OutboxPollInterval() time.Duration {

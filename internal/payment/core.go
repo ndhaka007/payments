@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/ndhaka007/payments/internal/compliance"
 	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/ledger"
 	"github.com/ndhaka007/payments/internal/ledger/account"
@@ -41,15 +42,16 @@ type Details struct {
 //
 // All multi-table mutations are wrapped in `tx.WithinTx` so either all commit or none do.
 type Core struct {
-	payments *payments.Core
-	legs     *legs.Core
-	history  history.Repository
-	quotes   *quote.Core
-	ledger   *ledger.Core
-	router   *rail.SmartRouter
-	outbox   outbox.Writer
-	tx       store.TxManager
-	log      *zap.Logger
+	payments   *payments.Core
+	legs       *legs.Core
+	history    history.Repository
+	quotes     *quote.Core
+	compliance *compliance.Pipeline
+	ledger     *ledger.Core
+	router     *rail.SmartRouter
+	outbox     outbox.Writer
+	tx         store.TxManager
+	log        *zap.Logger
 }
 
 func NewCore(
@@ -73,6 +75,11 @@ func NewCore(
 		tx:       tx,
 		log:      logger.Default().With(zap.String("component", "payment_orchestrator")),
 	}
+}
+
+// SetCompliance attaches an optional pre-flight Compliance & Risk pipeline.
+func (c *Core) SetCompliance(pipe *compliance.Pipeline) {
+	c.compliance = pipe
 }
 
 // Execute runs the full payment saga: Validate -> Route -> Reserve -> Dispatch (Safe Failover) -> Settle/Compensate.
@@ -114,6 +121,41 @@ func (c *Core) Execute(ctx context.Context, in payments.CreateInput) (Details, e
 			feeAmt = new(big.Int).Set(q.FeeAmount.Int)
 		}
 		consumedQuote = &q
+	}
+
+	// 0. Pre-flight Compliance & Risk Pipeline (Chain of Responsibility) BEFORE reserving funds.
+	if c.compliance != nil {
+		compRes, err := c.compliance.Evaluate(ctx, compliance.Request{
+			TenantID:        in.TenantID,
+			SourceAccountID: in.SourceAccountID,
+			SourceAsset:     in.SourceAsset,
+			SourceAmount:    srcAmt.Value,
+			DestAsset:       destAsset,
+			Destination:     in.Destination,
+		})
+		if err != nil {
+			return Details{}, err
+		}
+		if compRes.Decision == compliance.DecisionDeny {
+			return Details{}, fmt.Errorf("%w: %s", compliance.ErrDenied, compRes.Reason)
+		}
+		if compRes.Decision == compliance.DecisionReview {
+			// Persist payment in COMPLIANCE_PENDING without locking funds until ops approves.
+			held := payments.Entity{
+				ID: id.NewPayment(), TenantID: in.TenantID, IdempotencyKey: in.IdempotencyKey,
+				SourceAccountID: in.SourceAccountID, SourceAsset: in.SourceAsset, SourceAmount: types.FromBigInt(srcAmt.Value),
+				DestAsset: destAsset, DestAmount: types.FromBigInt(destAmt.Value), DestRailID: in.PreferredRailID,
+				DestDetails: types.EncryptedJSON[rail.Destination]{Data: in.Destination},
+				QuoteID: in.QuoteID, Status: payments.StatusCompliancePending, FailureReason: compRes.Reason,
+			}
+			_ = c.tx.WithinTx(ctx, func(txCtx context.Context) error {
+				if err := c.payments.Create(txCtx, held); err != nil {
+					return err
+				}
+				return c.history.Record(txCtx, held.ID, nil, string(payments.StatusCompliancePending), compRes.Reason)
+			})
+			return Details{Payment: held}, nil
+		}
 	}
 
 	// 1. Ask Smart Router for ranked healthy candidate rails BEFORE locking funds.
@@ -547,9 +589,212 @@ func (c *Core) HandleRailEvent(ctx context.Context, ev rail.Event) error {
 		}
 		return c.compensate(ctx, &p, pendingAcc.ID, reason)
 
+	case "PAYIN_CONFIRMED":
+		c.log.Info("async payin confirmed; crediting user account",
+			zap.String("payment_id", p.ID), zap.String("rail_id", ev.RailID), zap.String("tx_id", ev.RailTxID))
+		return c.settlePayin(ctx, &p, leg, ev.RailTxID)
+
 	default:
 		return nil
 	}
+}
+
+// PayinInput describes an inbound pay-in (Hosted Bank Page or On-Chain Stablecoin deposit).
+type PayinInput struct {
+	TenantID             string
+	IdempotencyKey       string
+	DestinationAccountID string
+	Asset                string
+	Amount               string
+	PreferredRailID      string
+	RequireHostedPage    bool
+	ReturnURL            string
+}
+
+// PayinResult returns the created payment ID and rail-specific funding instructions.
+type PayinResult struct {
+	PaymentID    string
+	Status       payments.Status
+	RailID       string
+	Instructions rail.PayinInstructions
+}
+
+// CreatePayin initiates an inbound funding flow (Hosted Bank Page redirect or Stablecoin deposit address).
+func (c *Core) CreatePayin(ctx context.Context, in PayinInput) (PayinResult, error) {
+	amt, err := money.Parse(in.Amount, in.Asset)
+	if err != nil || !amt.IsPositive() {
+		return PayinResult{}, fmt.Errorf("payment.CreatePayin: positive integer amount required")
+	}
+
+	cands, err := c.router.Route(ctx, rail.RouteRequest{
+		Asset:           in.Asset,
+		PreferredRailID: in.PreferredRailID,
+		RequirePayin:    true,
+		RequireHosted:   in.RequireHostedPage,
+	})
+	if err != nil {
+		return PayinResult{}, err
+	}
+
+	adapter := cands[0].Adapter
+	railID := adapter.Capabilities().RailID
+	payID := id.NewPayment()
+	legID := id.NewLeg()
+	extRef := payID + "_IN1"
+
+	instr, err := adapter.InitiatePayin(ctx, rail.PayinRequest{
+		PaymentID:   payID,
+		LegID:       legID,
+		ExternalRef: extRef,
+		Asset:       in.Asset,
+		Amount:      amt.Value,
+		ReturnURL:   in.ReturnURL,
+	})
+	if err != nil {
+		return PayinResult{}, err
+	}
+
+	p := payments.Entity{
+		ID:              payID,
+		TenantID:        in.TenantID,
+		IdempotencyKey:  in.IdempotencyKey,
+		SourceAccountID: in.DestinationAccountID, // Target user account to credit upon PAYIN_CONFIRMED
+		SourceAsset:     in.Asset,
+		SourceAmount:    types.FromBigInt(amt.Value),
+		DestAsset:       in.Asset,
+		DestAmount:      types.FromBigInt(amt.Value),
+		DestRailID:      railID,
+		Status:          payments.StatusAwaitingCustomerAction,
+	}
+	leg := legs.Entity{
+		ID:          legID,
+		PaymentID:   payID,
+		LegIndex:    1,
+		LegType:     "PAYIN",
+		RailID:      railID,
+		ExternalRef: extRef,
+		RedirectURL: instr.RedirectURL,
+		AssetCode:   in.Asset,
+		Amount:      types.FromBigInt(amt.Value),
+		Status:      "PENDING",
+	}
+
+	err = c.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := c.payments.Create(txCtx, p); err != nil {
+			return err
+		}
+		if err := c.history.Record(txCtx, p.ID, nil, string(payments.StatusAwaitingCustomerAction), "payin initiated"); err != nil {
+			return err
+		}
+		return c.legs.Create(txCtx, leg)
+	})
+	if err != nil {
+		return PayinResult{}, err
+	}
+
+	return PayinResult{
+		PaymentID:    payID,
+		Status:       p.Status,
+		RailID:       railID,
+		Instructions: instr,
+	}, nil
+}
+
+func (c *Core) settlePayin(ctx context.Context, p *payments.Entity, leg legs.Entity, railTxID string) error {
+	clearingCode := account.StripedCode(fmt.Sprintf("rail:%s:clearing:%s", leg.RailID, p.DestAsset), p.ID, account.DefaultSystemShards)
+	clearingAcc, err := c.ledger.Accounts.GetOrCreateSystem(ctx, account.CreateInput{
+		TenantID: p.TenantID, Code: clearingCode, AssetCode: p.DestAsset, AccountType: account.TypeAsset, AllowOverdraft: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	return c.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := c.legs.UpdateStatus(txCtx, leg.ID, "SETTLED", railTxID, ""); err != nil {
+			return err
+		}
+		// Double-entry payin credit: DEBIT rail:clearing (ASSET+), CREDIT user:available (LIABILITY+)
+		_, err := c.ledger.Post(txCtx, ledger.PostRequest{
+			TenantID: p.TenantID, PaymentID: &p.ID, PaymentLegID: &leg.ID,
+			IdempotencyKey: fmt.Sprintf("payin:%s:%s", p.ID, leg.ID),
+			ReferenceType:  "PAYIN", ReferenceID: p.ID,
+			Description:    fmt.Sprintf("Payin confirmed via %s (tx=%s)", leg.RailID, railTxID),
+			Postings: []posting.Request{
+				{AccountID: clearingAcc.ID, AssetCode: p.DestAsset, Direction: account.DirectionDebit, Amount: p.DestAmount.Int},
+				{AccountID: p.SourceAccountID, AssetCode: p.DestAsset, Direction: account.DirectionCredit, Amount: p.DestAmount.Int},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		p.Version, err = c.transitionWithHistory(txCtx, p.ID, p.Status, payments.StatusFundsReserved, p.Version, leg.RailID, "payin confirmed")
+		if err != nil {
+			return err
+		}
+		p.Version, err = c.transitionWithHistory(txCtx, p.ID, payments.StatusFundsReserved, payments.StatusCompleted, p.Version, leg.RailID, "user credited")
+		if err != nil {
+			return err
+		}
+		p.Status = payments.StatusCompleted
+		if c.outbox != nil {
+			return c.outbox.Enqueue(txCtx, "PAYMENT", p.ID, "payment.completed", map[string]any{
+				"payment_id": p.ID, "rail_id": leg.RailID, "rail_tx_id": railTxID, "status": p.Status,
+			})
+		}
+		return nil
+	})
+}
+
+// Refund posts an immutable reversing journal entry for a COMPLETED payment and transitions it to REVERSED.
+func (c *Core) Refund(ctx context.Context, tenantID, paymentID, idempotencyKey, reason string) (Details, error) {
+	p, err := c.payments.GetByID(ctx, paymentID)
+	if err != nil {
+		return Details{}, err
+	}
+	if p.Status != payments.StatusCompleted {
+		return Details{}, fmt.Errorf("%w: only COMPLETED payments can be refunded (current=%s)", payments.ErrInvalidTransition, p.Status)
+	}
+
+	settlementEntry, err := c.ledger.FindJournalByPaymentAndType(ctx, p.ID, "SETTLEMENT")
+	if err != nil || settlementEntry == nil {
+		return Details{}, fmt.Errorf("payment.Refund: settlement journal entry not found for %s", p.ID)
+	}
+
+	if idempotencyKey == "" {
+		idempotencyKey = "refund:" + p.ID
+	}
+
+	err = c.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		// 1. Reverse settlement journal entry (rail:settlement -> user:pending)
+		if _, err := c.ledger.Reverse(txCtx, tenantID, settlementEntry.ID, idempotencyKey+":settle", reason); err != nil {
+			return err
+		}
+		// 2. Also reverse the initial reserve entry (user:pending -> user:available) so user gets funds back!
+		reserveEntry, _ := c.ledger.FindJournalByPaymentAndType(txCtx, p.ID, "RESERVE")
+		if reserveEntry != nil {
+			if _, err := c.ledger.Reverse(txCtx, tenantID, reserveEntry.ID, idempotencyKey+":reserve", reason); err != nil {
+				return err
+			}
+		}
+
+		p.Version, err = c.transitionWithHistory(txCtx, p.ID, payments.StatusCompleted, payments.StatusReversed, p.Version, "", reason)
+		if err != nil {
+			return err
+		}
+		p.Status = payments.StatusReversed
+		health.DefaultMetrics().PaymentsTotal.WithLabelValues(string(p.Status), p.SourceAsset, p.DestAsset).Inc()
+
+		if c.outbox != nil {
+			return c.outbox.Enqueue(txCtx, "PAYMENT", p.ID, "payment.reversed", map[string]any{
+				"payment_id": p.ID, "reason": reason, "status": p.Status,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return Details{}, err
+	}
+	return c.Get(ctx, p.ID)
 }
 
 // PollUnknownLegs queries rails for legs stuck in STATUS_UNKNOWN (ambiguous 504 timeouts)

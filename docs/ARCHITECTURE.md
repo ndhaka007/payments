@@ -44,6 +44,8 @@ payments/
 ├── internal/
 │   ├── config/                       # Koanf layered TOML + env config loader (Singleton)
 │   ├── auth/                         # JWT signing & verification (golang-jwt/jwt/v5)
+│   ├── compliance/                   # Chain-of-Responsibility pre-flight checks (Sanctions, Limits, Redis Velocity)
+│   ├── notifier/                     # Kafka consumer -> HMAC-SHA256 signed outbound merchant webhooks + DLQ
 │   ├── store/                        # GORM pool + Unit-of-Work TxManager (context-propagated tx)
 │   ├── grpcserver/                   # Thin gRPC bootstrapper + Recovery/Trace/Zap/JWT/RateLimit/Idempotency interceptors
 │   ├── health/                       # Liveness (/healthz), Readiness (/readyz), gRPC Health, Prometheus (/metrics)
@@ -72,6 +74,8 @@ payments/
 │       ├── bank_mock.go              #   Concrete Strategy: Banking API + Hosted Bank Page
 │       ├── stablecoin_mock.go        #   Concrete Strategy: Stablecoin (USDC_BASE, USDC_SOL)
 │       └── server.go                 #   RailService gRPC server
+├── testing/
+│   └── perf/                         # Multi-profile gRPC load tester (`make perf`) + timestamped perf reports
 ├── .github/workflows/ci.yml          # Automated CI (buf lint/gen, go test -race, build, golangci-lint)
 ├── buf.yaml & buf.gen.yaml           # Buf linting & on-demand code generation
 ├── .golangci.yml                     # Strict static analysis (errcheck, exhaustive, sqlclosecheck, etc.)

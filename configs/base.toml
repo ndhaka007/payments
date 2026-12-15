@@ -43,3 +43,8 @@ pii_encryption_key = "dev-only-pii-aes256-key-change-in-prod"
 
 [rate_limit]
 requests_per_minute = 120
+
+[notifier]
+merchant_webhook_url = ""
+dlq_topic = "payments.events.dlq"
+max_retries = 3

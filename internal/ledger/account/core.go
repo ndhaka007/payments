@@ -70,5 +70,13 @@ func (c *Core) GetOrCreateSystem(ctx context.Context, in CreateInput) (Entity, e
 	if err == nil {
 		return existing, nil
 	}
-	return c.Create(ctx, in)
+	created, createErr := c.Create(ctx, in)
+	if createErr == nil {
+		return created, nil
+	}
+	// Handle benign concurrent creation race (SQLSTATE 23505): re-fetch the winning row.
+	if existing, err := c.repo.GetByCode(ctx, in.TenantID, in.Code); err == nil {
+		return existing, nil
+	}
+	return Entity{}, createErr
 }

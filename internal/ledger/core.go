@@ -249,3 +249,8 @@ func (c *Core) Reverse(ctx context.Context, tenantID, originalEntryID, idempoten
 		Postings:        reversed,
 	})
 }
+
+// FindJournalByPaymentAndType locates the latest journal entry for a payment and reference type (e.g. "SETTLEMENT").
+func (c *Core) FindJournalByPaymentAndType(ctx context.Context, paymentID, referenceType string) (*journal.Entity, error) {
+	return c.journalRepo.FindByPaymentAndType(ctx, paymentID, referenceType)
+}

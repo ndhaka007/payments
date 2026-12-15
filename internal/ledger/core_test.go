@@ -79,6 +79,17 @@ func (m *memAccRepo) GetTotalBalanceByPrefix(_ context.Context, tenantID, prefix
 	}
 	return sum, nil
 }
+func (m *memAccRepo) ListByPrefix(_ context.Context, tenantID, prefix string) ([]account.Entity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []account.Entity
+	for _, a := range m.accs {
+		if a.TenantID == tenantID && len(a.Code) >= len(prefix) && a.Code[:len(prefix)] == prefix {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
 func (m *memAccRepo) LockForUpdate(_ context.Context, ids []string) (map[string]account.Entity, map[string]account.Balance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -136,6 +147,17 @@ func (m *memJournalRepo) FindByIdempotencyKey(_ context.Context, tenantID, key s
 	if eid, ok := m.byIdem[tenantID+":"+key]; ok {
 		e := m.entries[eid]
 		return &e, nil
+	}
+	return nil, nil
+}
+func (m *memJournalRepo) FindByPaymentAndType(_ context.Context, paymentID, refType string) (*journal.Entity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.entries {
+		if e.PaymentID != nil && *e.PaymentID == paymentID && e.ReferenceType == refType {
+			cp := e
+			return &cp, nil
+		}
 	}
 	return nil, nil
 }

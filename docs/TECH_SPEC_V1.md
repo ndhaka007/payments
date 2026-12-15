@@ -528,7 +528,9 @@ All core APIs are defined as modular Protobuf v3 contracts under `proto/` (`gen/
 | `ledger.v1.LedgerService` (`proto/ledger/v1/ledger.proto`) | `CreateAccount` | Create a ledger account for a tenant and asset | `idempotency-key` |
 | `ledger.v1.LedgerService` | `Deposit` | Credit account via balanced double-entry journal | `idempotency-key` |
 | `ledger.v1.LedgerService` | `GetBalance` | Fetch O(1) materialized account balance | Yes (Read) |
-| `payment.v1.PaymentService` (`proto/payment/v1/payment.proto`) | `CreatePayment` | Initiate domestic, stablecoin, or cross-border payment (enforces locked quotes & books fees) | `idempotency-key` |
+| `payment.v1.PaymentService` (`proto/payment/v1/payment.proto`) | `CreatePayment` | Initiate domestic, stablecoin, or cross-border payment (compliance + locked quotes + fees) | `idempotency-key` |
+| `payment.v1.PaymentService` | `CreatePayin` | Initiate inbound Hosted Bank Page redirect or Stablecoin deposit flow | `idempotency-key` |
+| `payment.v1.PaymentService` | `RefundPayment` | Reverse settled & reserve journal entries immutably (`COMPLETED → REVERSED`) | `idempotency-key` |
 | `payment.v1.PaymentService` | `GetPayment` | Fetch payment state, legs, and rail references | Yes (Read) |
 | `quote.v1.QuoteService` (`proto/quote/v1/quote.proto`) | `CreateQuote` | Lock a TTL-bound FX rate & platform fee quote | `idempotency-key` |
 | `quote.v1.QuoteService` | `GetQuote` | Fetch a locked FX quote | Yes (Read) |

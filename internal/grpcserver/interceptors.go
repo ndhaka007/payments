@@ -148,6 +148,8 @@ var mutatingResponseFactories = map[string]func() proto.Message{
 	"/ledger.v1.LedgerService/CreateAccount":  func() proto.Message { return &ledgerv1.AccountResponse{} },
 	"/ledger.v1.LedgerService/Deposit":        func() proto.Message { return &ledgerv1.JournalEntryResponse{} },
 	"/payment.v1.PaymentService/CreatePayment": func() proto.Message { return &paymentv1.PaymentResponse{} },
+	"/payment.v1.PaymentService/CreatePayin":   func() proto.Message { return &paymentv1.PayinResponse{} },
+	"/payment.v1.PaymentService/RefundPayment": func() proto.Message { return &paymentv1.PaymentResponse{} },
 	"/quote.v1.QuoteService/CreateQuote":      func() proto.Message { return &quotev1.QuoteResponse{} },
 }
 

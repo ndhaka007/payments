@@ -13,6 +13,7 @@ import (
 	"github.com/ndhaka007/payments/internal/ledger/account"
 	"github.com/ndhaka007/payments/internal/ledger/journal"
 	"github.com/ndhaka007/payments/internal/ledger/posting"
+	"github.com/ndhaka007/payments/internal/notifier"
 	"github.com/ndhaka007/payments/internal/outbox"
 	"github.com/ndhaka007/payments/internal/payment"
 	"github.com/ndhaka007/payments/internal/payment/history"
@@ -96,6 +97,13 @@ func main() {
 	relay := outbox.NewRelay(db, kafkaPub, cfg.OutboxPollInterval(), cfg.Outbox.BatchSize)
 	recon := reconciler.NewCore(db, 30*time.Second)
 
+	disp := notifier.NewDispatcher(
+		cfg.Kafka.Brokers, cfg.Kafka.Topic, cfg.Notifier.DLQTopic,
+		"payments-notifier", cfg.Notifier.MerchantWebhookURL,
+		cfg.Auth.WebhookSecret, cfg.Notifier.MaxRetries,
+	)
+	defer disp.Close()
+
 	g, gCtx := errgroup.WithContext(ctx)
 
 	// Worker 1: Transactional Outbox -> Kafka Relay
@@ -106,6 +114,25 @@ func main() {
 	// Worker 2: Continuous Ledger Zero-Sum & Balance-Drift Reconciler
 	g.Go(func() error {
 		return recon.Run(gCtx)
+	})
+
+	// Worker 3: Outbound Signed Merchant Webhook Dispatcher (Kafka Consumer -> HTTP + DLQ)
+	g.Go(func() error {
+		return disp.Run(gCtx)
+	})
+
+	// Worker 4: Periodic Hot-Account Shard Sweeper (fees:revenue -> master)
+	g.Go(func() error {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-gCtx.Done():
+				return nil
+			case <-ticker.C:
+				_, _ = ledgerCore.SweepShardsToMaster(gCtx, "tn_default0001", "fees:revenue:USD", "USD", account.TypeRevenue)
+			}
+		}
 	})
 
 	// Worker 2: Ambiguous STATUS_UNKNOWN Leg Poller
