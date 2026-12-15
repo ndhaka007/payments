@@ -15,6 +15,7 @@ import (
 	"github.com/ndhaka007/payments/internal/auth"
 	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/idempotency"
+	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"github.com/ndhaka007/payments/pkg/trace"
 	"github.com/redis/go-redis/v9"
@@ -40,6 +41,17 @@ func TraceInterceptor() grpc.UnaryServerInterceptor {
 		}
 		_ = grpc.SetHeader(ctx, metadata.Pairs(trace.HeaderKey, tid))
 		return handler(trace.WithID(ctx, tid), req)
+	}
+}
+
+// ShardInterceptor routes each authenticated tenant to its assigned PostgreSQL shard via context.
+func ShardInterceptor(router *store.ShardRouter) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if router == nil || router.Count() <= 1 || strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(ctx, req)
+		}
+		tenantID := auth.TenantIDFromContext(ctx)
+		return handler(store.WithShard(ctx, router.ForTenant(tenantID)), req)
 	}
 }
 

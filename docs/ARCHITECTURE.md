@@ -20,6 +20,7 @@ payments/
 │   ├── base.toml                     # Shared defaults (DB, Redis, Kafka, JWT, Webhook HMAC, PII AES key, Rate Limit)
 │   ├── local.toml / staging.toml / prod.toml
 │   ├── prometheus.yml                # Prometheus scrape config
+│   ├── envoy.yaml                    # Envoy L7 HTTP/2 gRPC load balancer (3 server replicas)
 │   └── grafana/                      # Pre-provisioned Prometheus datasource & Payments Overview dashboard
 ├── proto/                            # Modular Protobuf v3 contracts (gen/ is gitignored, built via `make proto`)
 │   ├── common/v1/money.proto         #   Shared Money & Destination types
@@ -46,8 +47,8 @@ payments/
 │   ├── auth/                         # JWT signing & verification (golang-jwt/jwt/v5)
 │   ├── compliance/                   # Chain-of-Responsibility pre-flight checks (Sanctions, Limits, Redis Velocity)
 │   ├── notifier/                     # Kafka consumer -> HMAC-SHA256 signed outbound merchant webhooks + DLQ
-│   ├── store/                        # GORM pool + Unit-of-Work TxManager (context-propagated tx)
-│   ├── grpcserver/                   # Thin gRPC bootstrapper + Recovery/Trace/Zap/JWT/RateLimit/Idempotency interceptors
+│   ├── store/                        # GORM pool + Unit-of-Work TxManager + Tenant ShardRouter (`shard.go`)
+│   ├── grpcserver/                   # Thin gRPC bootstrapper + Recovery/Trace/Zap/JWT/Shard/RateLimit/Idempotency interceptors
 │   ├── health/                       # Liveness (/healthz), Readiness (/readyz), gRPC Health, Prometheus (/metrics)
 │   ├── webhook/                      # HMAC-SHA256 verified bank/chain webhook ingress + inbox_events repo
 │   ├── reconciler/                   # Continuous zero-sum & balance-drift verifier -> Prometheus gauge
@@ -81,8 +82,9 @@ payments/
 ├── .golangci.yml                     # Strict static analysis (errcheck, exhaustive, sqlclosecheck, etc.)
 ├── entrypoint.sh                     # Multi-role PID-1 entrypoint (`server` | `worker` | `migrate`)
 ├── Dockerfile                        # Multi-stage build (runs `buf generate` + builds all 3 binaries)
-├── docker-compose.yml                # Postgres 16, Redis 7, Kafka KRaft, migrate, server, worker, Prometheus, Grafana
-└── Makefile                          # Common dev targets (up, proto, token, mocks, migrate-up, test, lint, build)
+├── docker-compose.yml                # Single-node dev stack (Postgres, Redis, Kafka, migrate, server, worker, Prometheus, Grafana)
+├── docker-compose.scale.yml          # Scaled simulation (Envoy L7 + 3 servers + 2 Postgres shards + 2 workers)
+└── Makefile                          # Dev & perf targets (up, scale-up, proto, token, perf, perf-scale, test, lint, build)
 ```
 
 ---

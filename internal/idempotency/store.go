@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -76,8 +77,9 @@ func redisLockKey(tenantID, endpoint, key string) string {
 }
 
 func (s *HybridStore) Acquire(ctx context.Context, tenantID, endpoint, key, requestHash string, ttl time.Duration) (*CachedResponse, error) {
+	db := store.DB(ctx, s.db)
 	var row Entity
-	err := s.db.WithContext(ctx).
+	err := db.
 		Where("tenant_id = ? AND endpoint = ? AND idempotency_key = ? AND expires_at > NOW()", tenantID, endpoint, key).
 		First(&row).Error
 
@@ -107,7 +109,7 @@ func (s *HybridStore) Acquire(ctx context.Context, tenantID, endpoint, key, requ
 		}
 	}
 
-	res := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&Entity{
+	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&Entity{
 		TenantID:       tenantID,
 		Endpoint:       endpoint,
 		IdempotencyKey: key,
@@ -125,7 +127,7 @@ func (s *HybridStore) Acquire(ctx context.Context, tenantID, endpoint, key, requ
 }
 
 func (s *HybridStore) Complete(ctx context.Context, tenantID, endpoint, key string, statusCode int, body []byte) error {
-	err := s.db.WithContext(ctx).Model(&Entity{}).
+	err := store.DB(ctx, s.db).Model(&Entity{}).
 		Where("tenant_id = ? AND endpoint = ? AND idempotency_key = ?", tenantID, endpoint, key).
 		Updates(map[string]any{
 			"status":        "COMPLETED",
@@ -139,7 +141,7 @@ func (s *HybridStore) Complete(ctx context.Context, tenantID, endpoint, key stri
 }
 
 func (s *HybridStore) Release(ctx context.Context, tenantID, endpoint, key string) error {
-	err := s.db.WithContext(ctx).
+	err := store.DB(ctx, s.db).
 		Where("tenant_id = ? AND endpoint = ? AND idempotency_key = ? AND status = ?", tenantID, endpoint, key, "IN_PROGRESS").
 		Delete(&Entity{}).Error
 	if s.redis != nil {

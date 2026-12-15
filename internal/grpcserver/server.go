@@ -10,6 +10,7 @@ import (
 	"github.com/ndhaka007/payments/internal/auth"
 	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/idempotency"
+	"github.com/ndhaka007/payments/internal/store"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
@@ -22,6 +23,7 @@ func New(
 	quoteSrv quotev1.QuoteServiceServer,
 	railSrv railv1.RailServiceServer,
 	healthCore *health.Core,
+	shardRouter *store.ShardRouter,
 	jwtMgr *auth.JWTManager,
 	requireAuth bool,
 	rdb *redis.Client,
@@ -35,6 +37,7 @@ func New(
 			TraceInterceptor(),
 			LoggingInterceptor(),
 			JWTAuthInterceptor(jwtMgr, requireAuth),
+			ShardInterceptor(shardRouter),
 			RateLimitInterceptor(rdb, rateLimitPerMin),
 			IdempotencyInterceptor(idemStore, idemTTL),
 		),

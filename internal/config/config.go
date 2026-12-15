@@ -46,11 +46,12 @@ type ServerConfig struct {
 }
 
 type DatabaseConfig struct {
-	Dialect            string `koanf:"dialect"`
-	DSN                string `koanf:"dsn"`
-	MaxOpenConns       int    `koanf:"max_open_conns"`
-	MaxIdleConns       int    `koanf:"max_idle_conns"`
-	ConnMaxLifetimeMin int    `koanf:"conn_max_lifetime_min"`
+	Dialect            string   `koanf:"dialect"`
+	DSN                string   `koanf:"dsn"`
+	ShardDSNs          []string `koanf:"shard_dsns"`
+	MaxOpenConns       int      `koanf:"max_open_conns"`
+	MaxIdleConns       int      `koanf:"max_idle_conns"`
+	ConnMaxLifetimeMin int      `koanf:"conn_max_lifetime_min"`
 }
 
 // URL returns the configured database connection string (DSN).
@@ -190,6 +191,9 @@ func LoadConfig(configDir, envOverride string) (Config, error) {
 	// Support standard shortcuts if explicitly provided
 	if v := os.Getenv("DATABASE_URL"); v != "" {
 		cfg.Database.DSN = v
+	}
+	if v := os.Getenv("DATABASE_SHARD_DSNS"); v != "" {
+		cfg.Database.ShardDSNs = strings.Split(v, ",")
 	}
 	if v := os.Getenv("REDIS_ADDR"); v != "" {
 		cfg.Redis.Addr = v

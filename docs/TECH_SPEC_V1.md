@@ -300,7 +300,7 @@ CREATE TABLE inbox_events (
      2. `ALTER TABLE postings DETACH PARTITION postings_YYYY_MM CONCURRENTLY;` (zero table lock).
      3. Export detached partition to compressed **Apache Parquet** + SHA-256 manifest → upload to **S3** with **S3 Object Lock (WORM / Compliance Mode)** and lifecycle transition to **Glacier Instant Retrieval / Deep Archive**.
      4. Verify `row_count`, `SUM(DEBIT) == SUM(CREDIT)`, and checksum on S3 before running `DROP TABLE postings_YYYY_MM;` locally. Auditors query S3 Parquet directly via **AWS Athena / DuckDB / Trino**.
-   - **Extreme Write Scale (>50k TPS):** Horizontal tenant sharding by `tenant_id` (Citus or application-level shard routing).
+   - **Horizontal App & Tenant DB Sharding (Simulated in `docker-compose.scale.yml`):** Application-level tenant shard router (`internal/store/shard.go`, `fnv32a(tenant_id) % N`) wired via `ShardInterceptor` routes each tenant's transactions transparently to its owning PostgreSQL shard (`DATABASE_SHARD_DSNS`), with **Envoy L7 HTTP/2** load balancing gRPC across multiple stateless `payments-server` replicas (`make scale-up && make perf-scale`).
 6. **Two-Phase Holds (Pending → Settled):** Outbound payments first move funds from `user:available` to `user:pending` (Step 1: Reserve). Only upon rail finality does a second entry move `user:pending` → `rail:settlement` (Step 2: Capture). On failure, a compensating entry moves `user:pending` → `user:available` (Release).
 
 ---

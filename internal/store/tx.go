@@ -32,16 +32,24 @@ func (m *GormTxManager) WithinTx(ctx context.Context, fn func(ctx context.Contex
 	if _, ok := ctx.Value(txKey{}).(*gorm.DB); ok {
 		return fn(ctx)
 	}
-	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	target := m.db
+	if shardDB, ok := shardFromContext(ctx); ok {
+		target = shardDB
+	}
+	return target.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		txCtx := context.WithValue(ctx, txKey{}, tx)
 		return fn(txCtx)
 	})
 }
 
-// DB returns the active transaction *gorm.DB if inside WithinTx, otherwise the root pool.
+// DB returns the active transaction *gorm.DB if inside WithinTx,
+// otherwise the tenant's routed shard *gorm.DB, otherwise the root pool.
 func DB(ctx context.Context, root *gorm.DB) *gorm.DB {
 	if tx, ok := ctx.Value(txKey{}).(*gorm.DB); ok {
 		return tx
+	}
+	if shardDB, ok := shardFromContext(ctx); ok {
+		return shardDB.WithContext(ctx)
 	}
 	return root.WithContext(ctx)
 }

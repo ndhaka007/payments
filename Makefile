@@ -1,10 +1,16 @@
-.PHONY: up down logs migrate-up migrate-down migrate-status proto mocks lint test build token tidy
+.PHONY: up down scale-up scale-down logs migrate-up migrate-down migrate-status proto mocks lint test build token perf perf-scale tidy
 
 up:
 	docker compose up -d --build
 
 down:
 	docker compose down -v
+
+scale-up:
+	docker compose -f docker-compose.scale.yml up -d --build
+
+scale-down:
+	docker compose -f docker-compose.scale.yml down -v
 
 logs:
 	docker compose logs -f server worker
@@ -39,7 +45,10 @@ token:
 	go run ./cmd/tokengen
 
 perf:
-	go run ./testing/perf
+	go run ./testing/perf -mode single
+
+perf-scale:
+	go run ./testing/perf -mode scale
 
 tidy:
 	go mod tidy

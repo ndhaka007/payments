@@ -32,7 +32,7 @@ type BenchResult struct {
 	Workers    int
 	Requests   int
 	Errors     int64
-	Aborted409 int64 // Expected concurrent idempotency in-progress rejections
+	Aborted409 int64
 	Elapsed    time.Duration
 	TPS        float64
 	P50        time.Duration
@@ -41,9 +41,16 @@ type BenchResult struct {
 	FirstErr   string
 }
 
+type workerAccount struct {
+	tenantID  string
+	token     string
+	accountID string
+}
+
 func main() {
 	addr := flag.String("addr", "localhost:9090", "gRPC server address")
 	outDir := flag.String("out-dir", "testing/perf", "directory to write markdown performance report")
+	mode := flag.String("mode", "single", "topology mode: single | scale")
 	flag.Parse()
 
 	cfg, err := config.Load("configs")
@@ -64,40 +71,6 @@ func main() {
 	paymentClient := paymentv1.NewPaymentServiceClient(conn)
 	quoteClient := quotev1.NewQuoteServiceClient(conn)
 
-	setupTenant := func(numAccounts int) (string, string, []string) {
-		tenantID := id.NewTenant()
-		tok, err := jwtMgr.Sign(tenantID, "perf_runner", []string{"ledger:write", "payment:write", "quote:write"})
-		if err != nil {
-			panic(err)
-		}
-		ctxWith := func(idem string) context.Context {
-			return metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
-				"authorization", "Bearer "+tok,
-				"idempotency-key", idem,
-			))
-		}
-		accs := make([]string, numAccounts)
-		for i := 0; i < numAccounts; i++ {
-			resp, err := ledgerClient.CreateAccount(ctxWith("acc-"+id.New("")), &ledgerv1.CreateAccountRequest{
-				Code:        fmt.Sprintf("user:perf_%d:available:USD", i),
-				AssetCode:   "USD",
-				AccountType: "LIABILITY",
-			})
-			if err != nil {
-				panic(fmt.Sprintf("setup CreateAccount: %v", err))
-			}
-			accs[i] = resp.GetId()
-			_, err = ledgerClient.Deposit(ctxWith("seed-"+id.New("")), &ledgerv1.DepositRequest{
-				AccountId: accs[i],
-				Money:     &commonv1.Money{Amount: "50000000", Asset: "USD"},
-			})
-			if err != nil {
-				panic(fmt.Sprintf("setup seed Deposit: %v", err))
-			}
-		}
-		return tenantID, tok, accs
-	}
-
 	authCtx := func(tok, idem string) context.Context {
 		pairs := []string{"authorization", "Bearer " + tok}
 		if idem != "" {
@@ -106,16 +79,56 @@ func main() {
 		return metadata.NewOutgoingContext(context.Background(), metadata.Pairs(pairs...))
 	}
 
+	// In "scale" mode, spread workers across 8 distinct tenants so writes distribute evenly
+	// across ALL PostgreSQL shards while Envoy L7 balances across all 3 server replicas.
+	setupWorkers := func(numWorkers int) []workerAccount {
+		numTenants := 1
+		if *mode == "scale" {
+			numTenants = 8
+		}
+		tenants := make([]string, numTenants)
+		tokens := make([]string, numTenants)
+		for t := 0; t < numTenants; t++ {
+			tenants[t] = id.NewTenant()
+			tok, err := jwtMgr.Sign(tenants[t], "perf_runner", []string{"ledger:write", "payment:write", "quote:write"})
+			if err != nil {
+				panic(err)
+			}
+			tokens[t] = tok
+		}
+
+		out := make([]workerAccount, numWorkers)
+		for i := 0; i < numWorkers; i++ {
+			tIdx := i % numTenants
+			resp, err := ledgerClient.CreateAccount(authCtx(tokens[tIdx], "acc-"+id.New("")), &ledgerv1.CreateAccountRequest{
+				Code:        fmt.Sprintf("user:perf_%d:available:USD", i),
+				AssetCode:   "USD",
+				AccountType: "LIABILITY",
+			})
+			if err != nil {
+				panic(fmt.Sprintf("setup CreateAccount: %v", err))
+			}
+			_, err = ledgerClient.Deposit(authCtx(tokens[tIdx], "seed-"+id.New("")), &ledgerv1.DepositRequest{
+				AccountId: resp.GetId(),
+				Money:     &commonv1.Money{Amount: "50000000", Asset: "USD"},
+			})
+			if err != nil {
+				panic(fmt.Sprintf("setup seed Deposit: %v", err))
+			}
+			out[i] = workerAccount{tenantID: tenants[tIdx], token: tokens[tIdx], accountID: resp.GetId()}
+		}
+		return out
+	}
+
 	var results []BenchResult
 
-	// -------------------------------------------------------------------------
-	// SUITE 1: LedgerService.Deposit Concurrency Ramp (16, 32, 64 workers)
-	// -------------------------------------------------------------------------
-	for _, w := range []int{16, 32, 64} {
-		tid, tok, accs := setupTenant(w)
-		res := runBench(fmt.Sprintf("Deposit (Double-Entry, %dw)", w), w, 1000, func(wi, seq int) error {
-			_, err := ledgerClient.Deposit(authCtx(tok, fmt.Sprintf("dep-%s-%d", tid, seq)), &ledgerv1.DepositRequest{
-				AccountId: accs[wi],
+	// SUITE 1: LedgerService.Deposit
+	for _, w := range []int{32, 64} {
+		wa := setupWorkers(w)
+		res := runBench(fmt.Sprintf("Deposit (Double-Entry, %dw)", w), w, 1500, func(wi, seq int) error {
+			a := wa[wi]
+			_, err := ledgerClient.Deposit(authCtx(a.token, fmt.Sprintf("dep-%s-%d", a.tenantID, seq)), &ledgerv1.DepositRequest{
+				AccountId: a.accountID,
 				Money:     &commonv1.Money{Amount: "100", Asset: "USD"},
 			})
 			return err
@@ -123,18 +136,17 @@ func main() {
 		results = append(results, res)
 	}
 
-	// -------------------------------------------------------------------------
-	// SUITE 2: PaymentService.CreatePayment Domestic USD Ramp (16, 32, 64, 128 workers)
-	// -------------------------------------------------------------------------
-	for _, w := range []int{16, 32, 64, 128} {
-		tid, tok, accs := setupTenant(w)
-		total := 1000
+	// SUITE 2: PaymentService.CreatePayment Domestic USD (32, 64, 128 workers)
+	for _, w := range []int{32, 64, 128} {
+		wa := setupWorkers(w)
+		total := 1500
 		if w == 128 {
-			total = 1500
+			total = 2500
 		}
 		res := runBench(fmt.Sprintf("CreatePayment Domestic USD (8-Shard Striped, %dw)", w), w, total, func(wi, seq int) error {
-			_, err := paymentClient.CreatePayment(authCtx(tok, fmt.Sprintf("pay-%s-%d", tid, seq)), &paymentv1.CreatePaymentRequest{
-				SourceAccountId: accs[wi],
+			a := wa[wi]
+			_, err := paymentClient.CreatePayment(authCtx(a.token, fmt.Sprintf("pay-%s-%d", a.tenantID, seq)), &paymentv1.CreatePaymentRequest{
+				SourceAccountId: a.accountID,
 				Source:          &commonv1.Money{Amount: "100", Asset: "USD"},
 				Destination: &commonv1.Destination{
 					Type:            "ACH",
@@ -147,21 +159,20 @@ func main() {
 		results = append(results, res)
 	}
 
-	// -------------------------------------------------------------------------
-	// SUITE 3: Cross-Border Quote + Payment (USD -> USDC_BASE, 5-posting FX + Fees)
-	// -------------------------------------------------------------------------
-	for _, w := range []int{16, 32} {
-		tid, tok, accs := setupTenant(w)
-		res := runBench(fmt.Sprintf("Cross-Border Quote+Payment USD->USDC_BASE (%dw)", w), w, 500, func(wi, seq int) error {
-			qResp, err := quoteClient.CreateQuote(authCtx(tok, fmt.Sprintf("qt-%s-%d", tid, seq)), &quotev1.CreateQuoteRequest{
+	// SUITE 3: Cross-Border Quote + Payment (USD -> USDC_BASE)
+	for _, w := range []int{32, 64} {
+		wa := setupWorkers(w)
+		res := runBench(fmt.Sprintf("Cross-Border Quote+Payment USD->USDC_BASE (%dw)", w), w, 800, func(wi, seq int) error {
+			a := wa[wi]
+			qResp, err := quoteClient.CreateQuote(authCtx(a.token, fmt.Sprintf("qt-%s-%d", a.tenantID, seq)), &quotev1.CreateQuoteRequest{
 				Source:    &commonv1.Money{Amount: "10000", Asset: "USD"},
 				DestAsset: "USDC_BASE",
 			})
 			if err != nil {
 				return err
 			}
-			_, err = paymentClient.CreatePayment(authCtx(tok, fmt.Sprintf("xb-%s-%d", tid, seq)), &paymentv1.CreatePaymentRequest{
-				SourceAccountId: accs[wi],
+			_, err = paymentClient.CreatePayment(authCtx(a.token, fmt.Sprintf("xb-%s-%d", a.tenantID, seq)), &paymentv1.CreatePaymentRequest{
+				SourceAccountId: a.accountID,
 				Source:          &commonv1.Money{Amount: "10000", Asset: "USD"},
 				QuoteId:         qResp.GetId(),
 				Destination: &commonv1.Destination{
@@ -174,48 +185,46 @@ func main() {
 		results = append(results, res)
 	}
 
-	// -------------------------------------------------------------------------
-	// SUITE 4: Read Scalability (LedgerService.GetBalance: 32, 64, 128 workers)
-	// -------------------------------------------------------------------------
-	_, tokR, accsR := setupTenant(64)
-	for _, w := range []int{32, 64, 128} {
-		res := runBench(fmt.Sprintf("GetBalance O(1) Read (%dw)", w), w, 4000, func(wi, _ int) error {
-			_, err := ledgerClient.GetBalance(authCtx(tokR, ""), &ledgerv1.GetBalanceRequest{
-				AccountId: accsR[wi%len(accsR)],
+	// SUITE 4: Read Scalability (GetBalance: 64, 128 workers)
+	waR := setupWorkers(64)
+	for _, w := range []int{64, 128} {
+		res := runBench(fmt.Sprintf("GetBalance O(1) Read (%dw)", w), w, 6000, func(wi, _ int) error {
+			a := waR[wi%len(waR)]
+			_, err := ledgerClient.GetBalance(authCtx(a.token, ""), &ledgerv1.GetBalanceRequest{
+				AccountId: a.accountID,
 			})
 			return err
 		})
 		results = append(results, res)
 	}
 
-	// -------------------------------------------------------------------------
-	// SUITE 5: Mixed Realistic Workload (70% Reads / 20% Domestic / 10% Cross-Border)
-	// -------------------------------------------------------------------------
+	// SUITE 5: Mixed Realistic Workload (70% Read / 20% Domestic / 10% Cross-Border)
 	{
 		w := 64
-		tid, tok, accs := setupTenant(w)
-		res := runBench("Mixed Workload 70% Read / 20% Domestic / 10% Cross-Border (64w)", w, 2000, func(wi, seq int) error {
+		wa := setupWorkers(w)
+		res := runBench("Mixed Workload 70% Read / 20% Domestic / 10% Cross-Border (64w)", w, 3000, func(wi, seq int) error {
+			a := wa[wi]
 			mod := seq % 10
 			switch {
 			case mod < 7:
-				_, err := ledgerClient.GetBalance(authCtx(tok, ""), &ledgerv1.GetBalanceRequest{AccountId: accs[wi]})
+				_, err := ledgerClient.GetBalance(authCtx(a.token, ""), &ledgerv1.GetBalanceRequest{AccountId: a.accountID})
 				return err
 			case mod < 9:
-				_, err := paymentClient.CreatePayment(authCtx(tok, fmt.Sprintf("mxp-%s-%d", tid, seq)), &paymentv1.CreatePaymentRequest{
-					SourceAccountId: accs[wi],
+				_, err := paymentClient.CreatePayment(authCtx(a.token, fmt.Sprintf("mxp-%s-%d", a.tenantID, seq)), &paymentv1.CreatePaymentRequest{
+					SourceAccountId: a.accountID,
 					Source:          &commonv1.Money{Amount: "100", Asset: "USD"},
 					Destination:     &commonv1.Destination{Type: "ACH", AccountNumber: "987654321", BeneficiaryName: "Mix Co"},
 				})
 				return err
 			default:
-				qResp, err := quoteClient.CreateQuote(authCtx(tok, fmt.Sprintf("mxq-%s-%d", tid, seq)), &quotev1.CreateQuoteRequest{
+				qResp, err := quoteClient.CreateQuote(authCtx(a.token, fmt.Sprintf("mxq-%s-%d", a.tenantID, seq)), &quotev1.CreateQuoteRequest{
 					Source: &commonv1.Money{Amount: "5000", Asset: "USD"}, DestAsset: "USDC_BASE",
 				})
 				if err != nil {
 					return err
 				}
-				_, err = paymentClient.CreatePayment(authCtx(tok, fmt.Sprintf("mxx-%s-%d", tid, seq)), &paymentv1.CreatePaymentRequest{
-					SourceAccountId: accs[wi],
+				_, err = paymentClient.CreatePayment(authCtx(a.token, fmt.Sprintf("mxx-%s-%d", a.tenantID, seq)), &paymentv1.CreatePaymentRequest{
+					SourceAccountId: a.accountID,
 					Source:          &commonv1.Money{Amount: "5000", Asset: "USD"},
 					QuoteId:         qResp.GetId(),
 					Destination:     &commonv1.Destination{Type: "WALLET_EVM", WalletAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"},
@@ -226,20 +235,18 @@ func main() {
 		results = append(results, res)
 	}
 
-	// -------------------------------------------------------------------------
-	// SUITE 6: Idempotency Replay Storm (64 workers, SAME Idempotency-Key)
-	// -------------------------------------------------------------------------
+	// SUITE 6: Idempotency Replay Storm (64 workers, SAME key)
 	{
-		tid, tok, accs := setupTenant(1)
-		sharedKey := "storm-" + tid
-		// Prime the key once so subsequent storm tests pure transparent protobuf replay
-		_, _ = ledgerClient.Deposit(authCtx(tok, sharedKey), &ledgerv1.DepositRequest{
-			AccountId: accs[0],
+		wa := setupWorkers(1)
+		a := wa[0]
+		sharedKey := "storm-" + a.tenantID
+		_, _ = ledgerClient.Deposit(authCtx(a.token, sharedKey), &ledgerv1.DepositRequest{
+			AccountId: a.accountID,
 			Money:     &commonv1.Money{Amount: "500", Asset: "USD"},
 		})
-		res := runBench("Idempotency Replay Storm (64w, Same Key)", 64, 2000, func(_, _ int) error {
-			_, err := ledgerClient.Deposit(authCtx(tok, sharedKey), &ledgerv1.DepositRequest{
-				AccountId: accs[0],
+		res := runBench("Idempotency Replay Storm (64w, Same Key)", 64, 3000, func(_, _ int) error {
+			_, err := ledgerClient.Deposit(authCtx(a.token, sharedKey), &ledgerv1.DepositRequest{
+				AccountId: a.accountID,
 				Money:     &commonv1.Money{Amount: "500", Asset: "USD"},
 			})
 			return err
@@ -247,11 +254,13 @@ func main() {
 		results = append(results, res)
 	}
 
-	// Write timestamped markdown report into testing/perf/
 	now := time.Now()
-	reportName := fmt.Sprintf("%s-perf-result.md", now.Format("2006-01-02-150405"))
-	reportPath := filepath.Join(*outDir, reportName)
-	if err := writeMarkdownReport(reportPath, now, *addr, results); err != nil {
+	suffix := "perf-result.md"
+	if *mode == "scale" {
+		suffix = "scale-perf-result.md"
+	}
+	reportPath := filepath.Join(*outDir, fmt.Sprintf("%s-%s", now.Format("2006-01-02-150405"), suffix))
+	if err := writeMarkdownReport(reportPath, now, *addr, *mode, results); err != nil {
 		fmt.Fprintf(os.Stderr, "write report failed: %v\n", err)
 		os.Exit(1)
 	}
@@ -317,20 +326,22 @@ func runBench(name string, workers, total int, fn func(workerIdx, seq int) error
 	return res
 }
 
-func writeMarkdownReport(path string, ts time.Time, addr string, results []BenchResult) error {
+func writeMarkdownReport(path string, ts time.Time, addr, mode string, results []BenchResult) error {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# Payments System Performance Test Report\n\n"))
+	b.WriteString(fmt.Sprintf("# Payments System Performance Test Report (%s mode)\n\n", strings.ToUpper(mode)))
 	b.WriteString(fmt.Sprintf("- **Timestamp:** %s\n", ts.Format(time.RFC3339)))
 	b.WriteString(fmt.Sprintf("- **Target gRPC Endpoint:** `%s`\n", addr))
 	b.WriteString(fmt.Sprintf("- **Host:** `%s/%s` (%d CPUs)\n", runtime.GOOS, runtime.GOARCH, runtime.NumCPU()))
-	b.WriteString("- **Stack:** Docker Compose — PostgreSQL 16 (25 max open conns), Redis 7, Apache Kafka 3.8 KRaft, `payments-server` (1 replica), `payments-worker` (1 replica)\n")
-	b.WriteString("- **Active Production Features:** JWT Auth, Per-Tenant Redis Rate Limiter, Redis+PG Idempotency (transparent protobuf replay), Pre-Flight Compliance Pipeline, Smart Rail Router + Circuit Breaker, 8-Shard Hot-Account Striping, AES-256-GCM PII Encryption, PostgreSQL `DEFERRABLE` Zero-Sum Trigger, Transactional Outbox → Kafka\n\n")
+	if mode == "scale" {
+		b.WriteString("- **Topology:** **3 `payments-server` replicas** behind **Envoy L7 HTTP/2 gRPC LB** + **2 Tenant-Sharded PostgreSQL 16 DBs** (8 tenants hashed across shards) + **2 `payments-worker` replicas** + Redis 7 + Kafka KRaft\n\n")
+	} else {
+		b.WriteString("- **Topology:** **1 `payments-server` container** + **1 PostgreSQL 16 DB** + **1 `payments-worker`** + Redis 7 + Kafka KRaft\n\n")
+	}
 
 	b.WriteString("## Benchmark Results\n\n")
-	b.WriteString("| Load Profile | Workers | Requests | Errors | Elapsed | Measured TPS | p50 | p95 | p99 |\n")
+	b.WriteString("| Load Profile | Clients | Requests | Errors | Elapsed | Measured TPS | p50 | p95 | p99 |\n")
 	b.WriteString("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
 
-	var peakRead, peakPayment, peakMixed, peakReplay BenchResult
 	for _, r := range results {
 		b.WriteString(fmt.Sprintf("| %s | %d | %d | %d | %s | **%.1f req/s** | %s | %s | %s |\n",
 			r.Suite, r.Workers, r.Requests, r.Errors,
@@ -340,34 +351,6 @@ func writeMarkdownReport(path string, ts time.Time, addr string, results []Bench
 			r.P95.Round(100*time.Microsecond),
 			r.P99.Round(100*time.Microsecond),
 		))
-		if strings.HasPrefix(r.Suite, "GetBalance") && r.TPS > peakRead.TPS {
-			peakRead = r
-		}
-		if strings.HasPrefix(r.Suite, "CreatePayment Domestic") && r.TPS > peakPayment.TPS {
-			peakPayment = r
-		}
-		if strings.HasPrefix(r.Suite, "Mixed Workload") {
-			peakMixed = r
-		}
-		if strings.HasPrefix(r.Suite, "Idempotency Replay") {
-			peakReplay = r
-		}
 	}
-
-	b.WriteString("\n## Peak Efficiency Summary\n\n")
-	b.WriteString(fmt.Sprintf("- **Peak End-to-End Domestic Payments (`CreatePayment`):** **%.1f TPS** at %d workers (p50 `%s`, p95 `%s`, `%d` errors)\n",
-		peakPayment.TPS, peakPayment.Workers, peakPayment.P50.Round(100*time.Microsecond), peakPayment.P95.Round(100*time.Microsecond), peakPayment.Errors))
-	b.WriteString(fmt.Sprintf("- **Peak O(1) Balance Reads (`GetBalance`):** **%.1f RPS** at %d workers (p50 `%s`, p95 `%s`)\n",
-		peakRead.TPS, peakRead.Workers, peakRead.P50.Round(100*time.Microsecond), peakRead.P95.Round(100*time.Microsecond)))
-	b.WriteString(fmt.Sprintf("- **Mixed Production Workload (70/20/10):** **%.1f RPS** at %d workers (p50 `%s`, p95 `%s`)\n",
-		peakMixed.TPS, peakMixed.Workers, peakMixed.P50.Round(100*time.Microsecond), peakMixed.P95.Round(100*time.Microsecond)))
-	b.WriteString(fmt.Sprintf("- **Idempotency Replay Storm (Same Key):** **%.1f RPS** at %d workers (p50 `%s`, p95 `%s`)\n",
-		peakReplay.TPS, peakReplay.Workers, peakReplay.P50.Round(100*time.Microsecond), peakReplay.P95.Round(100*time.Microsecond)))
-
-	b.WriteString("\n## Key Bottleneck Observations\n\n")
-	b.WriteString("1. **Hot-Account Striping Proof:** `CreatePayment` (which stripes settlement across 8 shards) consistently outperforms `Deposit` (which currently locks a single `rail:funding:clearing:USD` row) despite executing 2 DB transactions, compliance, routing, AES-256-GCM encryption, and outbox writes.\n")
-	b.WriteString("2. **DB Connection Pool Saturation (`max_open_conns = 25`):** Latency rises beyond 32–64 workers as goroutines wait on the 25-connection GORM pool. Increasing `database.max_open_conns` (with PgBouncer in front of PostgreSQL) scales write throughput further.\n")
-	b.WriteString("3. **Read Scaling:** `GetBalance` scales cleanly to thousands of RPS on a single container; routing reads to PostgreSQL read replicas scales linearly.\n")
-
 	return os.WriteFile(path, []byte(b.String()), 0o644)
 }

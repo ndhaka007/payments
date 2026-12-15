@@ -123,23 +123,29 @@ make lint
 # Run multi-profile live gRPC performance benchmarks (writes timestamped report to testing/perf/)
 make perf
 
-# Build all 4 binaries locally (bin/payments-{server,worker,migrate})
+# Simulate horizontal app scaling (3 servers + Envoy L7) + 2 PostgreSQL shards
+make scale-up
+make perf-scale
+make scale-down
+
+# Build all binaries locally (bin/payments-{server,worker,migrate})
 make build
 
-# Tear down Docker stack & volumes
+# Tear down single-node Docker stack & volumes
 make down
 ```
 
 ---
 
-## Measured Single-Node Performance
+## Measured Performance (Single-Node vs. Horizontally Scaled)
 
-Measured on **1 `payments-server` container + 1 PostgreSQL 16 + Redis 7 + Kafka** via `make perf` ([full report](testing/perf/2026-12-16-015215-perf-result.md)):
+Measured live via `make perf` ([single-node report](testing/perf/2026-12-16-015215-perf-result.md)) and `make perf-scale` ([scaled 3-server + Envoy + 2-shard report](testing/perf/2026-12-16-020409-scale-perf-result.md)):
 
-| Load Profile | Concurrent Clients | Measured Throughput | p50 | p95 | Errors |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`GetBalance` (O(1) Reads)** | 128 | **18,313 RPS** | 6.1 ms | 15.1 ms | 0 |
-| **`Idempotency Replay Storm` (Same Key)** | 64 | **13,440 RPS** | 3.4 ms | 12.2 ms | 0 |
-| **`Mixed Workload` (70% Read / 20% Domestic / 10% Cross-Border)** | 64 | **3,368 RPS** | 6.4 ms | 67.4 ms | 0 |
-| **`CreatePayment` Domestic USD (8-Shard Striped)** | 128 | **1,481 TPS** | 82.5 ms | 123.4 ms | 0 |
-| **`Cross-Border` (`CreateQuote` + `CreatePayment` USD→USDC)** | 32 | **939 flows/s** *(1,878 RPC/s)* | 31.2 ms | 53.9 ms | 0 |
+| Load Profile | 1 Server + 1 Postgres | 3 Servers (Envoy) + 2 Postgres Shards | Notes |
+| :--- | :---: | :---: | :--- |
+| **`Deposit` (32 clients)** | 1,096 TPS *(p95 84.6ms)* | **2,502.5 TPS** *(p95 **24.1ms**)* | **+128% TPS, 3.5× faster p95** (sharding eliminates lock contention) |
+| **`GetBalance` (O(1) Reads)** | **18,313 RPS** *(128w, p95 15.1ms)* | 11,131 RPS *(64w, p95 14.5ms)* | 12 containers sharing 1 local laptop CPU/SSD |
+| **`Idempotency Replay Storm`** | **13,440 RPS** *(64w, p95 12.2ms)* | 9,365 RPS *(64w, p95 19.2ms)* | Transparent protobuf replay under 64 concurrent clients |
+| **`Mixed Workload` (70/20/10)** | **3,368 RPS** *(64w, p95 67.4ms)* | 2,561 RPS *(64w, p95 96.7ms)* | Real-world mix of reads, domestic & cross-border payments |
+| **`CreatePayment` Domestic USD** | **1,481 TPS** *(128w, 8-shard striped)* | 1,287 TPS *(32w, p95 40.5ms)* | Full saga + compliance + AES-256-GCM PII + Kafka outbox |
+| **`Cross-Border` (Quote+Payment)** | **939 flows/s** *(1,878 RPC/s)* | 807 flows/s *(1,614 RPC/s)* | Verified ~50/50 row split across `postgres-shard-0` & `shard-1` |

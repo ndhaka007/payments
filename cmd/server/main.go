@@ -61,17 +61,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// 1. GORM / PostgreSQL
-	db, err := store.OpenGORM(cfg.Database)
+	// 1. GORM / PostgreSQL (supports single primary OR multi-shard tenant routing)
+	shardRouter, err := store.OpenShards(cfg.Database)
 	if err != nil {
-		log.Fatal("failed to connect to postgres", zap.Error(err))
+		log.Fatal("failed to connect to postgres shards", zap.Error(err))
 	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		log.Fatal("failed to unwrap sql.DB", zap.Error(err))
-	}
-	defer func() { _ = sqlDB.Close() }()
-	log.Info("connected to PostgreSQL via GORM", zap.String("env", cfg.App.Env))
+	defer shardRouter.Close()
+	db := shardRouter.Primary()
+	log.Info("connected to PostgreSQL via GORM", zap.String("env", cfg.App.Env), zap.Int("db_shards", shardRouter.Count()))
 
 	// 2. Redis (Fast-path distributed idempotency locks)
 	rdb := redis.NewClient(&redis.Options{
@@ -147,6 +144,7 @@ func main() {
 		quote.NewServer(quoteCore),
 		rail.NewServer(registry),
 		healthCore,
+		shardRouter,
 		jwtMgr,
 		cfg.Auth.RequireAuth,
 		rdb,
