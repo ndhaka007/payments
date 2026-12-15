@@ -78,11 +78,12 @@ type IdempotencyConfig struct {
 }
 
 type AuthConfig struct {
-	JWTIssuer     string `koanf:"jwt_issuer"`
-	JWTSecret     string `koanf:"jwt_secret"`
-	JWTTTLMinutes int    `koanf:"jwt_ttl_minutes"`
-	RequireAuth   bool   `koanf:"require_auth"`
-	WebhookSecret string `koanf:"webhook_secret"`
+	JWTIssuer        string `koanf:"jwt_issuer"`
+	JWTSecret        string `koanf:"jwt_secret"`
+	JWTTTLMinutes    int    `koanf:"jwt_ttl_minutes"`
+	RequireAuth      bool   `koanf:"require_auth"`
+	WebhookSecret    string `koanf:"webhook_secret"`
+	PIIEncryptionKey string `koanf:"pii_encryption_key"`
 }
 
 type RateLimitConfig struct {
@@ -191,6 +192,9 @@ func LoadConfig(configDir, envOverride string) (Config, error) {
 	}
 	if v := os.Getenv("JWT_SECRET"); v != "" {
 		cfg.Auth.JWTSecret = v
+	}
+	if v := os.Getenv("PII_ENCRYPTION_KEY"); v != "" {
+		cfg.Auth.PIIEncryptionKey = v
 	}
 
 	cfgMu.Lock()

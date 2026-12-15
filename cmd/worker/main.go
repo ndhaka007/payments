@@ -22,6 +22,7 @@ import (
 	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/internal/reconciler"
 	"github.com/ndhaka007/payments/internal/store"
+	"github.com/ndhaka007/payments/pkg/crypto"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -41,6 +42,12 @@ func main() {
 
 	log := logger.Init(cfg.App.Env, cfg.App.LogLevel)
 	defer logger.Sync()
+
+	if cfg.Auth.PIIEncryptionKey != "" {
+		if _, err := crypto.InitDefault(cfg.Auth.PIIEncryptionKey); err != nil {
+			log.Fatal("worker: failed to initialize PII cipher", zap.Error(err))
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

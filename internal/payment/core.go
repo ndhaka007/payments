@@ -153,7 +153,7 @@ func (c *Core) Execute(ctx context.Context, in payments.CreateInput) (Details, e
 		DestAsset:       destAsset,
 		DestAmount:      types.FromBigInt(destAmt.Value),
 		DestRailID:      primaryAdapter.Capabilities().RailID,
-		DestDetails:     types.JSONValue[rail.Destination]{Data: in.Destination},
+		DestDetails:     types.EncryptedJSON[rail.Destination]{Data: in.Destination},
 		QuoteID:         in.QuoteID,
 		Status:          payments.StatusCreated,
 		Metadata:        types.JSONMap(in.Metadata),

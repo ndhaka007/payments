@@ -21,6 +21,10 @@ if [ "${APP_ENV}" = "prod" ] && [ -z "${JWT_SECRET:-}" ] && [ -z "${PAYMENTS_AUT
   echo "[entrypoint] ERROR: JWT_SECRET or PAYMENTS_AUTH__JWT_SECRET must be set in prod" >&2
   exit 1
 fi
+if [ "${APP_ENV}" = "prod" ] && [ -z "${PII_ENCRYPTION_KEY:-}" ] && [ -z "${PAYMENTS_AUTH__PII_ENCRYPTION_KEY:-}" ]; then
+  echo "[entrypoint] ERROR: PII_ENCRYPTION_KEY or PAYMENTS_AUTH__PII_ENCRYPTION_KEY must be set in prod" >&2
+  exit 1
+fi
 
 case "${ROLE}" in
   server)

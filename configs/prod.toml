@@ -12,5 +12,6 @@ batch_size = 200
 
 [auth]
 require_auth = true
-# MUST be injected via PAYMENTS_AUTH__JWT_SECRET in production
+# MUST be injected via PAYMENTS_AUTH__JWT_SECRET and PAYMENTS_AUTH__PII_ENCRYPTION_KEY in production
 jwt_secret = ""
+pii_encryption_key = ""

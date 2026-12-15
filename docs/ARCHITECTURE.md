@@ -13,17 +13,19 @@ Every domain entity owns strictly its own table and follows a consistent file st
 payments/
 ├── cmd/
 │   ├── server/main.go                # gRPC (:9090) + Health/Prometheus/Webhook HTTP (:8080) via errgroup
-│   ├── worker/main.go                # Dedicated Transactional Outbox -> Kafka relay worker
-│   └── migrate/main.go               # Dedicated PostgreSQL Goose v3 migration CLI
+│   ├── worker/main.go                # Kafka Outbox Relay + Ledger Invariant Reconciler + Ambiguous-Leg Poller
+│   ├── migrate/main.go               # Dedicated PostgreSQL Goose v3 migration CLI
+│   └── tokengen/main.go              # Local dev JWT minter (`make token`)
 ├── configs/
-│   ├── base.toml                     # Shared defaults
-│   ├── local.toml                    # Local dev overrides
-│   ├── staging.toml                  # Staging overrides
-│   └── prod.toml                     # Production overrides (secrets injected via PAYMENTS_* env)
+│   ├── base.toml                     # Shared defaults (DB, Redis, Kafka, JWT, Webhook HMAC, PII AES key, Rate Limit)
+│   ├── local.toml / staging.toml / prod.toml
+│   ├── prometheus.yml                # Prometheus scrape config
+│   └── grafana/                      # Pre-provisioned Prometheus datasource & Payments Overview dashboard
 ├── proto/                            # Modular Protobuf v3 contracts (gen/ is gitignored, built via `make proto`)
 │   ├── common/v1/money.proto         #   Shared Money & Destination types
 │   ├── ledger/v1/ledger.proto        #   LedgerService
 │   ├── payment/v1/payment.proto      #   PaymentService
+│   ├── quote/v1/quote.proto          #   QuoteService
 │   └── rail/v1/rail.proto            #   RailService
 ├── migrations/                       # Modular Go-based Goose v3 migrations (up + down)
 │   ├── 00001_create_ledger_tables.go
@@ -32,31 +34,35 @@ payments/
 │   ├── 00004_create_reliability_tables.go
 │   └── 00005_scaling_indexes_and_snapshots.go
 ├── pkg/
+│   ├── crypto/                       # AES-256-GCM PII encryption + Mask() log redaction
 │   ├── id/                           # 14-char base62 ID generator (VARCHAR(14))
 │   ├── logger/                       # Process-wide Zap logger (Singleton)
 │   ├── money/                        # Exact big.Int minor-unit arithmetic (zero floats)
-│   ├── types/                        # GORM sql.Scanner / driver.Valuer (BigInt, JSONMap, JSONValue[T])
+│   ├── trace/                        # x-trace-id correlation across gRPC -> Zap -> Outbox -> Kafka
+│   ├── types/                        # GORM Scanner/Valuer (BigInt, JSONMap, EncryptedJSON[T])
 │   └── validate/                     # Shared Ozzo rules (EntityID, AssetCode, PositiveMinorUnits, DecimalRate)
 ├── internal/
 │   ├── config/                       # Koanf layered TOML + env config loader (Singleton)
 │   ├── auth/                         # JWT signing & verification (golang-jwt/jwt/v5)
 │   ├── store/                        # GORM pool + Unit-of-Work TxManager (context-propagated tx)
-│   ├── grpcserver/                   # Thin gRPC bootstrapper + Recovery/Zap/JWT/Idempotency interceptors
+│   ├── grpcserver/                   # Thin gRPC bootstrapper + Recovery/Trace/Zap/JWT/RateLimit/Idempotency interceptors
 │   ├── health/                       # Liveness (/healthz), Readiness (/readyz), gRPC Health, Prometheus (/metrics)
-│   ├── webhook/                      # External bank/chain HTTP webhook ingress + inbox_events repo
+│   ├── webhook/                      # HMAC-SHA256 verified bank/chain webhook ingress + inbox_events repo
+│   ├── reconciler/                   # Continuous zero-sum & balance-drift verifier -> Prometheus gauge
 │   ├── idempotency/                  # Redis fast distributed lock + PostgreSQL durable replay store
-│   ├── outbox/                       # Transactional Outbox poller (FOR UPDATE SKIP LOCKED) -> Kafka
+│   ├── outbox/                       # Transactional Outbox poller (FOR UPDATE SKIP LOCKED) -> Kafka (with x-trace-id)
+│   ├── quote/                        # entity.go, validator.go, repo.go, core.go (shopspring/decimal), server.go
 │   ├── ledger/
-│   │   ├── account/                  #   entity.go, validator.go, repo.go, core.go  (accounts & balances)
-│   │   ├── journal/                  #   entity.go, validator.go, repo.go           (journal_entries)
-│   │   ├── posting/                  #   entity.go, validator.go, repo.go           (postings)
+│   │   ├── account/                  #   entity.go, validator.go, repo.go, core.go, striping.go
+│   │   ├── journal/                  #   entity.go, validator.go, repo.go
+│   │   ├── posting/                  #   entity.go, validator.go, repo.go
 │   │   ├── core.go                   #   Atomic double-entry coordinator (WithinTx)
 │   │   └── server.go                 #   LedgerService gRPC server
 │   ├── payment/
-│   │   ├── payments/                 #   entity.go, state_machine.go, validator.go, repo.go, core.go
+│   │   ├── payments/                 #   entity.go (EncryptedJSON PII), state_machine.go, validator.go, repo.go, core.go
 │   │   ├── legs/                     #   entity.go, validator.go, repo.go, core.go
 │   │   ├── history/                  #   entity.go, repo.go
-│   │   ├── core.go                   #   Saga Orchestrator (Reserve -> Route -> Failover -> Settle/Compensate)
+│   │   ├── core.go                   #   Saga Orchestrator (Quote -> Reserve -> Route -> Failover -> Settle/Compensate)
 │   │   └── server.go                 #   PaymentService gRPC server
 │   └── rail/
 │       ├── adapter.go                #   Strategy interface (RailAdapter) + typed FailureClass
@@ -66,12 +72,13 @@ payments/
 │       ├── bank_mock.go              #   Concrete Strategy: Banking API + Hosted Bank Page
 │       ├── stablecoin_mock.go        #   Concrete Strategy: Stablecoin (USDC_BASE, USDC_SOL)
 │       └── server.go                 #   RailService gRPC server
+├── .github/workflows/ci.yml          # Automated CI (buf lint/gen, go test -race, build, golangci-lint)
 ├── buf.yaml & buf.gen.yaml           # Buf linting & on-demand code generation
 ├── .golangci.yml                     # Strict static analysis (errcheck, exhaustive, sqlclosecheck, etc.)
 ├── entrypoint.sh                     # Multi-role PID-1 entrypoint (`server` | `worker` | `migrate`)
 ├── Dockerfile                        # Multi-stage build (runs `buf generate` + builds all 3 binaries)
-├── docker-compose.yml                # Postgres 16, Redis 7, Kafka KRaft, one-shot migrate, server, worker
-└── Makefile                          # Common dev targets (up, proto, mocks, migrate-up, test, lint, build)
+├── docker-compose.yml                # Postgres 16, Redis 7, Kafka KRaft, migrate, server, worker, Prometheus, Grafana
+└── Makefile                          # Common dev targets (up, proto, token, mocks, migrate-up, test, lint, build)
 ```
 
 ---
@@ -108,7 +115,8 @@ payments/
 | **Unit of Work + SRP Repos** | `store.TxManager` (`WithinTx`) + 1 `repo.go` per table | Every repo owns strictly one table while multi-table mutations commit atomically in one PostgreSQL transaction. |
 | **State Machine** | `payments.ValidateTransition` | Enforces legal payment lifecycle transitions and blocks invalid state jumps. |
 | **Circuit Breaker** | `rail.CircuitBreaker` | Automatically shifts traffic away from failing banks/chains (`CLOSED -> OPEN -> HALF_OPEN`). |
-| **Interceptor Chain** | `grpcserver` (`Recovery -> Zap/Prometheus -> JWT -> Idempotency`) | Clean cross-cutting concerns across all gRPC services. |
+| **Interceptor Chain** | `grpcserver` (`Recovery -> Trace -> Zap/Prometheus -> JWT -> RateLimit -> Idempotency`) | Clean cross-cutting concerns across all gRPC services, including transparent protobuf replay. |
+| **Envelope Encryption** | `pkg/crypto` + `types.EncryptedJSON[T]` | Transparently encrypts PII (`payments.dest_details`) at rest with AES-256-GCM in PostgreSQL JSONB. |
 | **Transactional Outbox** | `outbox.Relay` (`cmd/worker` → Kafka) | Guarantees at-least-once event delivery with zero dual-write risk and independent worker scaling. |
 | **Hot-Account Striping** | `account.StripedCode` + `GetTotalBalanceByPrefix` | Splits high-TPS system/omnibus accounts across `N` shards to avoid PostgreSQL `FOR UPDATE` row lock contention; supports Sweep-to-Master, Multi-Shard Gather Debit, and Omnibus Netting. |
 

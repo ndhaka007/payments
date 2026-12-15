@@ -39,6 +39,7 @@ jwt_secret = "dev-only-change-me-in-prod"
 jwt_ttl_minutes = 60
 require_auth = true
 webhook_secret = "dev-webhook-hmac-secret"
+pii_encryption_key = "dev-only-pii-aes256-key-change-in-prod"
 
 [rate_limit]
 requests_per_minute = 120

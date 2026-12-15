@@ -29,6 +29,7 @@ import (
 	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/internal/webhook"
+	"github.com/ndhaka007/payments/pkg/crypto"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -46,6 +47,14 @@ func main() {
 
 	log := logger.Init(cfg.App.Env, cfg.App.LogLevel)
 	defer logger.Sync()
+
+	// Initialize AES-256-GCM PII encryption cipher for sensitive fields at rest
+	if cfg.Auth.PIIEncryptionKey != "" {
+		if _, err := crypto.InitDefault(cfg.Auth.PIIEncryptionKey); err != nil {
+			log.Fatal("failed to initialize PII cipher", zap.Error(err))
+		}
+		log.Info("PII AES-256-GCM encryption enabled")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

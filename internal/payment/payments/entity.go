@@ -23,8 +23,8 @@ type Entity struct {
 	SourceAmount    types.BigInt                        `json:"source_amount" gorm:"column:source_amount;type:numeric(38,0)"`
 	DestAsset       string                              `json:"dest_asset" gorm:"column:dest_asset"`
 	DestAmount      types.BigInt                        `json:"dest_amount" gorm:"column:dest_amount;type:numeric(38,0)"`
-	DestRailID      string                              `json:"dest_rail_id" gorm:"column:dest_rail_id"`
-	DestDetails     types.JSONValue[rail.Destination]   `json:"dest_details" gorm:"column:dest_details;type:jsonb"`
+	DestRailID      string                                `json:"dest_rail_id" gorm:"column:dest_rail_id"`
+	DestDetails     types.EncryptedJSON[rail.Destination] `json:"dest_details" gorm:"column:dest_details;type:jsonb"`
 	QuoteID         *string                             `json:"quote_id,omitempty" gorm:"column:quote_id"`
 	Status          Status                              `json:"status" gorm:"column:status"`
 	FailureReason   string                              `json:"failure_reason,omitempty" gorm:"column:failure_reason"`

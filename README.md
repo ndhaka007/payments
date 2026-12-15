@@ -37,10 +37,14 @@ This platform decouples **core accounting** from **external money movement**:
 
 ### Production Reliability, Security & Observability
 - **Defense-in-Depth Idempotency:** Redis fast-path distributed locks + PostgreSQL durable replay store with SHA-256 payload mismatch detection and **transparent protobuf replay** on gRPC retries.
+- **PII Encryption at Rest (`pkg/crypto`):** Sensitive payment destination details (IBAN, account/routing numbers, beneficiary names) are transparently encrypted with **AES-256-GCM** (`types.EncryptedJSON[T]`) before writing to PostgreSQL, with `crypto.Mask()` for safe log redaction.
+- **HMAC-SHA256 Webhook Security:** Inbound rail webhooks verify `X-Signature: t=<ts>,v1=<sig>` with constant-time comparison and a 5-minute replay window before inbox deduplication and async settlement.
+- **Per-Tenant Redis Rate Limiting & `x-trace-id` Correlation:** Fixed-window Redis rate limiter (`codes.ResourceExhausted`) + end-to-end `x-trace-id` propagated across gRPC → Zap logs → Outbox → Kafka headers.
+- **Hot-Account Striping & Continuous Ledger Reconciler:** High-TPS system accounts (`fees:revenue`, `rail:*:settlement`, `treasury:fx_pool`) are striped across 8 shards (`account.StripedCode`), and `cmd/worker` continuously verifies zero-sum & balance-drift invariants into Prometheus (`payments_ledger_invariant_violations`).
 - **Transactional Outbox → Kafka:** Events are committed in the same DB transaction as ledger/payment mutations and relayed to Apache Kafka by an independently scalable `cmd/worker` binary (`FOR UPDATE SKIP LOCKED` + exponential backoff).
-- **JWT Auth & Ozzo Validation:** `golang-jwt/jwt/v5` unary interceptor extracting verified `tenant_id`/`actor_id`, plus co-located `ozzo-validation` rules under every entity.
-- **Health Probes & Prometheus/Grafana Metrics:** Built-in `GET /healthz`, `GET /readyz` (PostgreSQL + Redis checks), gRPC `grpc.health.v1.Health`, and `GET /metrics` wired to Prometheus + Grafana in Docker Compose.
-- **Clean Deployment & Scaling:** Modular Protobuf/gRPC (`buf`, `gen/` gitignored), Goose v3 Go migrations (`cmd/migrate`), layered Koanf TOML configs (`base.toml` → `{local,staging,prod}.toml` → `PAYMENTS_*` env), Zap structured logging, `mockgen` directives, `.golangci.yml`, and a PID-1 multi-role `entrypoint.sh` (`server` | `worker` | `migrate`).
+- **JWT Auth & Ozzo Validation:** `golang-jwt/jwt/v5` unary interceptor (`make token` to mint a local dev JWT) plus co-located `ozzo-validation` rules under every entity.
+- **Pre-Provisioned Prometheus & Grafana:** Built-in `GET /healthz`, `GET /readyz`, gRPC `grpc.health.v1.Health`, and `GET /metrics` with a pre-provisioned Grafana `Payments Overview` dashboard in Docker Compose.
+- **Clean Deployment, Migrations & CI:** Modular Protobuf/gRPC (`buf`, `gen/` gitignored), 5 Goose v3 Go migrations (`cmd/migrate`), layered Koanf TOML configs, Zap logging, `mockgen`, `.golangci.yml`, GitHub Actions CI (`.github/workflows/ci.yml`), and a PID-1 multi-role `entrypoint.sh` (`server` | `worker` | `migrate`).
 
 ---
 
@@ -97,6 +101,9 @@ make up
 ### 5. Useful Commands
 
 ```bash
+# Mint a local dev JWT for grpcurl / Postman testing
+make token
+
 # Inspect or run Goose migrations directly against local Postgres
 make migrate-status
 make migrate-up

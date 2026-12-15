@@ -528,8 +528,10 @@ All core APIs are defined as modular Protobuf v3 contracts under `proto/` (`gen/
 | `ledger.v1.LedgerService` (`proto/ledger/v1/ledger.proto`) | `CreateAccount` | Create a ledger account for a tenant and asset | `idempotency-key` |
 | `ledger.v1.LedgerService` | `Deposit` | Credit account via balanced double-entry journal | `idempotency-key` |
 | `ledger.v1.LedgerService` | `GetBalance` | Fetch O(1) materialized account balance | Yes (Read) |
-| `payment.v1.PaymentService` (`proto/payment/v1/payment.proto`) | `CreatePayment` | Initiate domestic, stablecoin, or cross-border payment | `idempotency-key` |
+| `payment.v1.PaymentService` (`proto/payment/v1/payment.proto`) | `CreatePayment` | Initiate domestic, stablecoin, or cross-border payment (enforces locked quotes & books fees) | `idempotency-key` |
 | `payment.v1.PaymentService` | `GetPayment` | Fetch payment state, legs, and rail references | Yes (Read) |
+| `quote.v1.QuoteService` (`proto/quote/v1/quote.proto`) | `CreateQuote` | Lock a TTL-bound FX rate & platform fee quote | `idempotency-key` |
+| `quote.v1.QuoteService` | `GetQuote` | Fetch a locked FX quote | Yes (Read) |
 | `rail.v1.RailService` (`proto/rail/v1/rail.proto`) | `ListRails` | List registered bank & stablecoin rail capabilities | Yes (Read) |
 | `grpc.health.v1.Health` | `Check` / `Watch` | Standard Kubernetes gRPC health probe | Yes (Read) |
 
@@ -539,7 +541,7 @@ All core APIs are defined as modular Protobuf v3 contracts under `proto/` (`gen/
 | `GET /healthz` | `internal/health` | Liveness probe |
 | `GET /readyz` | `internal/health` | Readiness probe (pings PostgreSQL & Redis) |
 | `GET /metrics` | `internal/health` | Prometheus / Grafana metrics scrape endpoint |
-| `POST /v1/webhooks/rails/{rail_id}` | `internal/webhook` | External bank/chain webhook ingress (inbox-deduplicated) |
+| `POST /v1/webhooks/rails/{rail_id}` | `internal/webhook` | HMAC-SHA256 verified bank/chain webhook ingress (5-min replay window + inbox dedup + async settlement) |
 
 ---
 
@@ -550,12 +552,12 @@ All core APIs are defined as modular Protobuf v3 contracts under `proto/` (`gen/
 - **Primary Database & ORM:** **PostgreSQL 16+** via **GORM** (`VARCHAR(14)` IDs, `NUMERIC(38,0)` minor units via `pkg/types.BigInt`, `JSONB` via `pkg/types.JSONMap`, deferred zero-sum constraint trigger)
 - **Migrations:** **Goose v3** (`pressly/goose/v3`) with modular Go migrations in `migrations/` run via dedicated `cmd/migrate` binary
 - **Config, Logging, Validation & Auth:** **Koanf** (layered TOML `base.toml` → `{local,staging,prod}.toml` → `PAYMENTS_*` env), **Zap** (`go.uber.org/zap`), **Ozzo Validation** (`ozzo-validation/v4` + `shopspring/decimal`), **JWT** (`golang-jwt/jwt/v5`)
-- **Observability:** **Prometheus** (`/metrics` via `prometheus/client_golang`) ready for **Grafana** dashboards + gRPC/HTTP health probes
-- **Cache & Event Streaming:** **Redis 7** (fast-path idempotency locks) + **Apache Kafka** (fed via `cmd/worker` PostgreSQL Outbox `SKIP LOCKED` relay)
-- **Deployment & Scaling:** Unified multi-stage **Docker** image with PID-1 `entrypoint.sh` supporting independently scalable roles (`server`, `worker`, `migrate`), plus `mockgen` & `.golangci.yml`
+- **Security & Encryption:** **JWT** (`golang-jwt/jwt/v5`), **HMAC-SHA256** webhook signature verification (5-min replay window), **AES-256-GCM** PII envelope encryption (`pkg/crypto` + `types.EncryptedJSON[T]`), and per-tenant **Redis** rate limiting
+- **Observability:** **Prometheus** (`/metrics`) + pre-provisioned **Grafana** dashboard (`payments-overview.json`), continuous ledger invariant reconciler (`internal/reconciler`), `x-trace-id` propagation across gRPC → Zap → Outbox → Kafka, and gRPC/HTTP health probes
+- **Cache & Event Streaming:** **Redis 7** (fast-path idempotency locks + rate limiting) + **Apache Kafka** (fed via `cmd/worker` PostgreSQL Outbox `SKIP LOCKED` relay)
+- **Deployment, CI & Scaling:** Unified multi-stage **Docker** image with PID-1 `entrypoint.sh` (`server`, `worker`, `migrate`), `cmd/tokengen` (`make token`), `.github/workflows/ci.yml`, `mockgen`, and `.golangci.yml`
 
 ### Phased Delivery Plan
-1. **Phase 1 (Implemented) — Core Ledger, Modular gRPC & Production Foundation:** Strict SRP vertical-slice entities (`ledger/{account,journal,posting}`, `payment/{payments,legs,history}`, `health`, `webhook`), unified Entity+GORM models, modular Protobuf/gRPC (`buf`), Goose Go migrations (`cmd/migrate`), Koanf TOML, Zap, Ozzo, JWT interceptor, Redis+PG idempotency, Outbox→Kafka (`cmd/worker`), Smart Router + Circuit Breaker, Prometheus `/metrics`, and race-tested unit suite.
-2. **Phase 2 — FX Quotes, Async Webhooks & Integration Tests:** `internal/quote` entity, webhook-driven async settlement & ambiguous-timeout poller, `mockgen` test mocks, and Docker/Testcontainers integration suite.
-3. **Phase 3 — 3-Way Reconciliation & Observability Stack:** Continuous zero-sum & balance-drift verifier, 3-way rail reconciliation worker, and Prometheus + Grafana dashboards in `docker-compose.yml`.
-4. **Phase 4 — Compliance, Security & Scale Hardening:** Pluggable KYC/KYT/velocity `CompliancePipeline`, Redis rate limiter, hot-account striping, and chaos testing.
+1. **Phase 1 (Implemented) — Core Ledger, Modular gRPC & Production Foundation:** Strict SRP vertical-slice entities (`ledger/{account,journal,posting}`, `payment/{payments,legs,history}`, `quote`, `health`, `webhook`, `reconciler`), unified Entity+GORM models with AES-256-GCM PII encryption, hot-account striping + scaling migration `00005`, modular Protobuf/gRPC (`buf`), Goose Go migrations (`cmd/migrate`), Koanf TOML, Zap, Ozzo, JWT + Redis rate limiter + transparent protobuf idempotency replay + `x-trace-id` → Kafka, HMAC webhook verification + async settlement + ambiguous-leg poller (`cmd/worker`), Smart Router + Circuit Breaker, pre-provisioned Prometheus/Grafana, CI workflow, and 11 race-tested test suites.
+2. **Phase 2 — Compliance Pipeline & Outbound Merchant Webhooks:** Pluggable KYC/KYT/velocity `CompliancePipeline`, Kafka consumer delivering signed outbound merchant webhooks with DLQ, and `CreatePayin` / `RefundPayment` RPCs.
+3. **Phase 3 — Live Rail Integrations & Cold Archival:** Real sandbox bank/stablecoin custody adapters, hot-account shard sweeper job, and automated S3 Parquet (WORM) partition archiver.
