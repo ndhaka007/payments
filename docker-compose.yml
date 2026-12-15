@@ -55,7 +55,7 @@ services:
   migrate:
     build: .
     container_name: payments-migrate
-    command: ["migrate", "-cmd", "up"]
+    command: ["migrate", "up"]
     depends_on:
       postgres:
         condition: service_healthy

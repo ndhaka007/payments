@@ -11,16 +11,23 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ndhaka007/payments/configs"
-	"github.com/ndhaka007/payments/internal/api"
 	"github.com/ndhaka007/payments/internal/auth"
+	"github.com/ndhaka007/payments/internal/config"
 	"github.com/ndhaka007/payments/internal/grpcserver"
+	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/idempotency"
 	"github.com/ndhaka007/payments/internal/ledger"
+	"github.com/ndhaka007/payments/internal/ledger/account"
+	"github.com/ndhaka007/payments/internal/ledger/journal"
+	"github.com/ndhaka007/payments/internal/ledger/posting"
 	"github.com/ndhaka007/payments/internal/outbox"
 	"github.com/ndhaka007/payments/internal/payment"
+	"github.com/ndhaka007/payments/internal/payment/history"
+	"github.com/ndhaka007/payments/internal/payment/legs"
+	"github.com/ndhaka007/payments/internal/payment/payments"
 	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/internal/store"
+	"github.com/ndhaka007/payments/internal/webhook"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -31,7 +38,7 @@ func main() {
 	configDir := flag.String("config-dir", "configs", "directory containing TOML config files")
 	flag.Parse()
 
-	cfg, err := configs.Load(*configDir)
+	cfg, err := config.Load(*configDir)
 	if err != nil {
 		panic("server: load config: " + err.Error())
 	}
@@ -67,7 +74,7 @@ func main() {
 		log.Info("connected to Redis", zap.String("addr", cfg.Redis.Addr))
 	}
 
-	// 3. Register Rail Factories & Pluggable Bank + Stablecoin Rails (Factory + Singleton Registry)
+	// 3. Register Rail Factories & Pluggable Bank + Stablecoin Rails
 	registry := rail.GlobalRegistry()
 	registry.RegisterFactory(rail.RailTypeBankAPI, rail.NewMockBankAdapter)
 	registry.RegisterFactory(rail.RailTypeBankHostedPage, rail.NewMockBankAdapter)
@@ -86,29 +93,53 @@ func main() {
 		}
 	}
 
-	// 4. Core Domain Wiring
+	// 4. Wire Single-Responsibility Entity Repos & Domain Cores
 	txMgr := store.NewGormTxManager(db)
-	ledgerSvc := ledger.NewService(ledger.NewGormRepository(db), txMgr)
-	smartRouter := rail.NewSmartRouter(registry)
-	outboxWriter := outbox.NewGormWriter(db)
-	payRepo := payment.NewGormRepository(db)
-	orchestrator := payment.NewOrchestrator(payRepo, ledgerSvc, smartRouter, outboxWriter, txMgr)
+
+	ledgerCore := ledger.NewCore(
+		account.NewRepo(db),
+		journal.NewRepo(db),
+		posting.NewRepo(db),
+		txMgr,
+	)
+
+	paymentCore := payment.NewCore(
+		payments.NewCore(payments.NewRepo(db)),
+		legs.NewCore(legs.NewRepo(db)),
+		history.NewRepo(db),
+		ledgerCore,
+		rail.NewSmartRouter(registry),
+		outbox.NewGormWriter(db),
+		txMgr,
+	)
+
 	idemStore := idempotency.NewHybridStore(db, rdb)
 	jwtMgr := auth.NewJWTManager(cfg.Auth.JWTIssuer, cfg.Auth.JWTSecret, time.Duration(cfg.Auth.JWTTTLMinutes)*time.Minute)
 
-	// 5. Build gRPC Server (:9090) & HTTP/JSON Gateway (:8080)
-	grpcSvc := grpcserver.NewServer(ledgerSvc, orchestrator, registry)
-	grpcSrv := grpcserver.NewGRPCServer(grpcSvc, jwtMgr, cfg.Auth.RequireAuth, idemStore, cfg.IdempotencyTTL())
+	// 5. Primary gRPC Server (:9090) + Health/Prometheus/Webhook HTTP Server (:8080)
+	healthCore := health.NewCore(db, rdb)
+	grpcSrv := grpcserver.New(
+		ledger.NewServer(ledgerCore),
+		payment.NewServer(paymentCore),
+		rail.NewServer(registry),
+		healthCore,
+		jwtMgr,
+		cfg.Auth.RequireAuth,
+		idemStore,
+		cfg.IdempotencyTTL(),
+	)
 
-	httpHandlers := api.NewHandlers(ledgerSvc, orchestrator, payRepo, registry)
-	httpRouter := api.NewRouter(httpHandlers, jwtMgr, cfg.Auth.RequireAuth, idemStore, cfg.IdempotencyTTL())
+	httpMux := http.NewServeMux()
+	health.NewServer(healthCore).RegisterRoutes(httpMux)
+	webhook.NewHandler(webhook.NewRepo(db), registry).RegisterRoutes(httpMux)
+
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.HTTPAddr,
-		Handler:           httpRouter,
+		Handler:           httpMux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	// 6. Run gRPC + HTTP concurrently with coordinated graceful shutdown via errgroup
+	// 6. Coordinated Lifecycle & Graceful Shutdown via errgroup
 	g, gCtx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
@@ -121,7 +152,7 @@ func main() {
 	})
 
 	g.Go(func() error {
-		log.Info("HTTP gateway listening", zap.String("addr", cfg.Server.HTTPAddr))
+		log.Info("webhook/health HTTP server listening", zap.String("addr", cfg.Server.HTTPAddr))
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			return err
 		}

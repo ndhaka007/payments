@@ -503,32 +503,44 @@ Breaks are categorized automatically:
 
 ---
 
-## 7. Core API Design (REST)
+## 7. Core API Design (Modular gRPC + Ops/Webhook HTTP)
 
-| Method & Path | Purpose | Idempotent |
+All core APIs are defined as modular Protobuf v3 contracts under `proto/` (`gen/` is gitignored and generated on demand via `make proto` / `buf generate`). Mutating RPCs require `authorization: Bearer <jwt>` and `idempotency-key` in gRPC metadata.
+
+### gRPC Services (`:9090`)
+| Service & Proto | RPC | Purpose | Idempotent |
+| :--- | :--- | :--- | :--- |
+| `ledger.v1.LedgerService` (`proto/ledger/v1/ledger.proto`) | `CreateAccount` | Create a ledger account for a tenant and asset | `idempotency-key` |
+| `ledger.v1.LedgerService` | `Deposit` | Credit account via balanced double-entry journal | `idempotency-key` |
+| `ledger.v1.LedgerService` | `GetBalance` | Fetch O(1) materialized account balance | Yes (Read) |
+| `payment.v1.PaymentService` (`proto/payment/v1/payment.proto`) | `CreatePayment` | Initiate domestic, stablecoin, or cross-border payment | `idempotency-key` |
+| `payment.v1.PaymentService` | `GetPayment` | Fetch payment state, legs, and rail references | Yes (Read) |
+| `rail.v1.RailService` (`proto/rail/v1/rail.proto`) | `ListRails` | List registered bank & stablecoin rail capabilities | Yes (Read) |
+| `grpc.health.v1.Health` | `Check` / `Watch` | Standard Kubernetes gRPC health probe | Yes (Read) |
+
+### Ops & Webhook HTTP Endpoints (`:8080`)
+| Method & Path | Owner | Purpose |
 | :--- | :--- | :--- |
-| `POST /v1/accounts` | Create a ledger account for a user/entity and asset | `Idempotency-Key` |
-| `POST /v1/accounts/{id}/deposit` | Credit account via balanced double-entry journal | `Idempotency-Key` |
-| `GET /v1/accounts/{id}/balances` | Retrieve materialized balance for an account | Yes (Read) |
-| `POST /v1/payments` | Initiate domestic, stablecoin, or cross-border payment | `Idempotency-Key` |
-| `GET /v1/payments/{id}` | Fetch payment state, leg statuses, and rail references | Yes (Read) |
-| `GET /v1/rails` | List active rails, capabilities, assets, and corridors | Yes (Read) |
-| `POST /v1/webhooks/rails/{rail_id}` | Provider webhook ingress (inbox-deduplicated) | Provider Event ID |
+| `GET /healthz` | `internal/health` | Liveness probe |
+| `GET /readyz` | `internal/health` | Readiness probe (pings PostgreSQL & Redis) |
+| `GET /metrics` | `internal/health` | Prometheus / Grafana metrics scrape endpoint |
+| `POST /v1/webhooks/rails/{rail_id}` | `internal/webhook` | External bank/chain webhook ingress (inbox-deduplicated) |
 
 ---
 
 ## 8. Confirmed Tech Stack & Phased Roadmap
 
 ### Tech Stack (v1)
-- **Language & Runtime:** **Go 1.23+** (`net/http`, `pgx/v5`, `math/big`, `log/slog`)
-- **Primary Database:** **PostgreSQL 16+** (`VARCHAR(14)` IDs, `NUMERIC(38,0)` minor units, deferred zero-sum constraint trigger)
-- **Cache / Distributed Locks:** **Redis 7** (fast-path idempotency locking)
-- **Event Streaming:** **Apache Kafka** (fed via PostgreSQL Transactional Outbox `SKIP LOCKED` relay)
-- **Containerization:** **Docker & Docker Compose**
-- **Stablecoin Custody (Phase 3):** Fireblocks, Turnkey, or Circle Programmable Wallets
+- **Language & Runtime:** **Go 1.23+** (`google.golang.org/grpc`, `buf`, `golang.org/x/sync/errgroup`)
+- **Primary Database & ORM:** **PostgreSQL 16+** via **GORM** (`VARCHAR(14)` IDs, `NUMERIC(38,0)` minor units via `pkg/types.BigInt`, `JSONB` via `pkg/types.JSONMap`, deferred zero-sum constraint trigger)
+- **Migrations:** **Goose v3** (`pressly/goose/v3`) with modular Go migrations in `migrations/` run via dedicated `cmd/migrate` binary
+- **Config, Logging, Validation & Auth:** **Koanf** (layered TOML `base.toml` → `{local,staging,prod}.toml` → `PAYMENTS_*` env), **Zap** (`go.uber.org/zap`), **Ozzo Validation** (`ozzo-validation/v4` + `shopspring/decimal`), **JWT** (`golang-jwt/jwt/v5`)
+- **Observability:** **Prometheus** (`/metrics` via `prometheus/client_golang`) ready for **Grafana** dashboards + gRPC/HTTP health probes
+- **Cache & Event Streaming:** **Redis 7** (fast-path idempotency locks) + **Apache Kafka** (fed via `cmd/worker` PostgreSQL Outbox `SKIP LOCKED` relay)
+- **Deployment & Scaling:** Unified multi-stage **Docker** image with PID-1 `entrypoint.sh` supporting independently scalable roles (`server`, `worker`, `migrate`), plus `mockgen` & `.golangci.yml`
 
 ### Phased Delivery Plan
-1. **Phase 1 (Implemented) — Core Ledger & API Foundation:** PostgreSQL schema (`VARCHAR(14)` IDs), double-entry posting engine, two-phase holds, Redis+PG idempotency middleware, State Machine + Outbox Relay → Kafka, Smart Router + Circuit Breaker, `MockBankAdapter` + `MockStablecoinAdapter`, and race-tested unit suite.
-2. **Phase 2 — First Real Banking Rail & Reconciliation:** Implement sandbox/live bank rail (ACH/SEPA/UPI or Hosted Bank Page), signed inbound/outbound webhooks, and automated 3-way reconciliation worker.
-3. **Phase 3 — Stablecoin Rail:** Integrate custody/MPC signer, EVM/Solana USDC adapter, chain finality indexer, gas accounting, and KYT screening hook.
-4. **Phase 4 — Cross-Border FX Engine & Hardening:** Live FX quote locking (`POST /v1/quotes`), compliance review queue, hot-account striping load tests, and chaos testing.
+1. **Phase 1 (Implemented) — Core Ledger, Modular gRPC & Production Foundation:** Strict SRP vertical-slice entities (`ledger/{account,journal,posting}`, `payment/{payments,legs,history}`, `health`, `webhook`), unified Entity+GORM models, modular Protobuf/gRPC (`buf`), Goose Go migrations (`cmd/migrate`), Koanf TOML, Zap, Ozzo, JWT interceptor, Redis+PG idempotency, Outbox→Kafka (`cmd/worker`), Smart Router + Circuit Breaker, Prometheus `/metrics`, and race-tested unit suite.
+2. **Phase 2 — FX Quotes, Async Webhooks & Integration Tests:** `internal/quote` entity, webhook-driven async settlement & ambiguous-timeout poller, `mockgen` test mocks, and Docker/Testcontainers integration suite.
+3. **Phase 3 — 3-Way Reconciliation & Observability Stack:** Continuous zero-sum & balance-drift verifier, 3-way rail reconciliation worker, and Prometheus + Grafana dashboards in `docker-compose.yml`.
+4. **Phase 4 — Compliance, Security & Scale Hardening:** Pluggable KYC/KYT/velocity `CompliancePipeline`, Redis rate limiter, hot-account striping, and chaos testing.

@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+option go_package = "github.com/ndhaka007/payments/gen/ledger/v1;ledgerv1";
+
+import "common/v1/money.proto";
+
+// LedgerService manages Chart of Accounts, balances, and double-entry deposits.
+service LedgerService {
+  rpc CreateAccount(CreateAccountRequest) returns (AccountResponse);
+  rpc Deposit(DepositRequest) returns (JournalEntryResponse);
+  rpc GetBalance(GetBalanceRequest) returns (BalanceResponse);
+}
+
+message CreateAccountRequest {
+  string code = 1;
+  string asset_code = 2;
+  string account_type = 3; // ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE
+  bool allow_overdraft = 4;
+}
+
+message AccountResponse {
+  string id = 1; // VARCHAR(14)
+  string tenant_id = 2;
+  string code = 3;
+  string asset_code = 4;
+  string account_type = 5;
+  string normal_balance = 6;
+  string status = 7;
+}
+
+message DepositRequest {
+  string account_id = 1; // VARCHAR(14)
+  common.v1.Money money = 2;
+}
+
+message JournalEntryResponse {
+  string id = 1; // VARCHAR(14)
+  string reference_type = 2;
+  string reference_id = 3;
+  string description = 4;
+  int32 postings_count = 5;
+}
+
+message GetBalanceRequest {
+  string account_id = 1; // VARCHAR(14)
+}
+
+message BalanceResponse {
+  string account_id = 1;
+  string asset_code = 2;
+  string posted_balance = 3; // Exact integer string in minor units
+  int64 version = 4;
+}

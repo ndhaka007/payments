@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package payment.v1;
+
+option go_package = "github.com/ndhaka007/payments/gen/payment/v1;paymentv1";
+
+import "common/v1/money.proto";
+
+// PaymentService orchestrates domestic banking, stablecoin, and cross-border payments.
+service PaymentService {
+  rpc CreatePayment(CreatePaymentRequest) returns (PaymentResponse);
+  rpc GetPayment(GetPaymentRequest) returns (PaymentResponse);
+}
+
+message CreatePaymentRequest {
+  string source_account_id = 1; // VARCHAR(14)
+  common.v1.Money source = 2;
+  common.v1.Money destination_amount = 3; // Optional for single-currency
+  string preferred_rail_id = 4;
+  common.v1.Destination destination = 5;
+  string quote_id = 6;
+}
+
+message GetPaymentRequest {
+  string payment_id = 1; // VARCHAR(14)
+}
+
+message PaymentLeg {
+  string id = 1;
+  int32 leg_index = 2;
+  string leg_type = 3;
+  string rail_id = 4;
+  string external_ref = 5;
+  string rail_tx_id = 6;
+  string asset_code = 7;
+  string amount = 8;
+  string status = 9;
+  string failure_code = 10;
+}
+
+message PaymentResponse {
+  string id = 1;
+  string tenant_id = 2;
+  string source_account_id = 3;
+  string source_asset = 4;
+  string source_amount = 5;
+  string dest_asset = 6;
+  string dest_amount = 7;
+  string dest_rail_id = 8;
+  string status = 9;
+  string failure_reason = 10;
+  repeated PaymentLeg legs = 11;
+}

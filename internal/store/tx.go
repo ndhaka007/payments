@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ndhaka007/payments/configs"
+	"github.com/ndhaka007/payments/internal/config"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -47,7 +47,7 @@ func DB(ctx context.Context, root *gorm.DB) *gorm.DB {
 }
 
 // OpenGORM opens a configured PostgreSQL connection pool via GORM.
-func OpenGORM(cfg configs.DatabaseConfig) (*gorm.DB, error) {
+func OpenGORM(cfg config.DatabaseConfig) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(cfg.DSN), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Warn),
 	})

@@ -1,71 +1,99 @@
 # Payments & Double-Entry Ledger Architecture
 
-## 1. Repository Layout (Clean / Hexagonal Architecture)
+## 1. Repository Layout (Strict SRP Vertical Slices)
+
+Every domain entity owns strictly its own table and follows a consistent file structure:
+- **`entity.go`**: Single unified domain + GORM model (`pkg/types` handles `NUMERIC(38,0)` and `JSONB` with zero duplicate `*Row` structs).
+- **`validator.go`**: Co-located `ozzo-validation` rules for that entity.
+- **`repo.go`**: Persistence strictly for that entity's table (with `//go:generate mockgen`).
+- **`core.go`**: Domain business logic (or atomic cross-repo coordinator using `store.TxManager.WithinTx`).
+- **`server.go`**: Domain gRPC service implementation (`LedgerService`, `PaymentService`, `RailService`).
 
 ```text
 payments/
 ├── cmd/
-│   └── server/
-│       └── main.go                   # Composition root: wires DB, Redis, Kafka, Rails, Router, HTTP server
+│   ├── server/main.go                # gRPC (:9090) + Health/Prometheus/Webhook HTTP (:8080) via errgroup
+│   ├── worker/main.go                # Dedicated Transactional Outbox -> Kafka relay worker
+│   └── migrate/main.go               # Dedicated PostgreSQL Goose v3 migration CLI
 ├── configs/
-│   └── config.go                     # Typed env configuration (PG, Redis, Kafka, HTTP)
-├── docs/
-│   └── ARCHITECTURE.md               # This file: LLD patterns & table mental model
-├── migrations/
-│   └── 001_initial_schema.sql        # Heavily commented PostgreSQL schema (VARCHAR(14) IDs)
+│   ├── base.toml                     # Shared defaults
+│   ├── local.toml                    # Local dev overrides
+│   ├── staging.toml                  # Staging overrides
+│   └── prod.toml                     # Production overrides (secrets injected via PAYMENTS_* env)
+├── proto/                            # Modular Protobuf v3 contracts (gen/ is gitignored, built via `make proto`)
+│   ├── common/v1/money.proto         #   Shared Money & Destination types
+│   ├── ledger/v1/ledger.proto        #   LedgerService
+│   ├── payment/v1/payment.proto      #   PaymentService
+│   └── rail/v1/rail.proto            #   RailService
+├── migrations/                       # Modular Go-based Goose v3 migrations (up + down)
+│   ├── 00001_create_ledger_tables.go
+│   ├── 00002_create_payment_tables.go
+│   ├── 00003_create_journal_and_postings.go
+│   └── 00004_create_reliability_tables.go
 ├── pkg/
 │   ├── id/                           # 14-char base62 ID generator (VARCHAR(14))
-│   ├── logger/                       # Structured slog logger (singleton/context-aware)
-│   └── money/                        # Exact big.Int minor-unit arithmetic (zero floats)
+│   ├── logger/                       # Process-wide Zap logger (Singleton)
+│   ├── money/                        # Exact big.Int minor-unit arithmetic (zero floats)
+│   ├── types/                        # GORM sql.Scanner / driver.Valuer (BigInt, JSONMap, JSONValue[T])
+│   └── validate/                     # Shared Ozzo rules (EntityID, AssetCode, PositiveMinorUnits, DecimalRate)
 ├── internal/
-│   ├── store/                        # Unit-of-Work (TxManager) & PostgreSQL/Redis connection singletons
-│   ├── ledger/                       # Core Double-Entry Bookkeeping (Accounts, Journals, Postings, Balances)
-│   ├── idempotency/                  # Redis fast-lock + PostgreSQL durable idempotency store
-│   ├── rail/                         # Extensible Rail Layer:
-│   │   ├── adapter.go                #   Strategy interface (RailAdapter)
-│   │   ├── registry.go               #   Singleton Registry + Factory for pluggable rails
-│   │   ├── circuit_breaker.go        #   Per-rail Circuit Breaker (CLOSED / OPEN / HALF_OPEN)
-│   │   ├── router.go                 #   Smart Router (Filter -> Score -> Select -> Safe Failover)
-│   │   ├── bank_mock.go              #   Concrete Strategy: Banking Rail + Hosted Bank Page
-│   │   └── stablecoin_mock.go        #   Concrete Strategy: Stablecoin Rail (USDC on Base/Solana)
-│   ├── payment/                      # Payment Orchestrator:
-│   │   ├── state_machine.go          #   Explicit State Machine (valid transitions only)
-│   │   ├── service.go                #   Saga Orchestrator (Reserve -> Route -> Execute -> Settle/Compensate)
-│   │   └── repo.go                   #   PostgreSQL repository for payments, legs, quotes
-│   ├── outbox/                       # Transactional Outbox poller (SKIP LOCKED) -> Kafka publisher
-│   └── api/                          # HTTP Transport:
-│       ├── server.go                 #   Go 1.23 ServeMux router
-│       ├── middleware.go             #   Request ID, structured logging, Idempotency-Key middleware
-│       └── handlers.go               #   Accounts, Balances, Quotes, Payments, Rails, Webhooks
-├── docker-compose.yml                # PostgreSQL 16, Redis 7, Apache Kafka (KRaft), Payments App
-├── Dockerfile                        # Multi-stage Go build
-├── Makefile                          # Common dev commands (up, down, migrate, test, run)
-└── go.mod
+│   ├── config/                       # Koanf layered TOML + env config loader (Singleton)
+│   ├── auth/                         # JWT signing & verification (golang-jwt/jwt/v5)
+│   ├── store/                        # GORM pool + Unit-of-Work TxManager (context-propagated tx)
+│   ├── grpcserver/                   # Thin gRPC bootstrapper + Recovery/Zap/JWT/Idempotency interceptors
+│   ├── health/                       # Liveness (/healthz), Readiness (/readyz), gRPC Health, Prometheus (/metrics)
+│   ├── webhook/                      # External bank/chain HTTP webhook ingress + inbox_events repo
+│   ├── idempotency/                  # Redis fast distributed lock + PostgreSQL durable replay store
+│   ├── outbox/                       # Transactional Outbox poller (FOR UPDATE SKIP LOCKED) -> Kafka
+│   ├── ledger/
+│   │   ├── account/                  #   entity.go, validator.go, repo.go, core.go  (accounts & balances)
+│   │   ├── journal/                  #   entity.go, validator.go, repo.go           (journal_entries)
+│   │   ├── posting/                  #   entity.go, validator.go, repo.go           (postings)
+│   │   ├── core.go                   #   Atomic double-entry coordinator (WithinTx)
+│   │   └── server.go                 #   LedgerService gRPC server
+│   ├── payment/
+│   │   ├── payments/                 #   entity.go, state_machine.go, validator.go, repo.go, core.go
+│   │   ├── legs/                     #   entity.go, validator.go, repo.go, core.go
+│   │   ├── history/                  #   entity.go, repo.go
+│   │   ├── core.go                   #   Saga Orchestrator (Reserve -> Route -> Failover -> Settle/Compensate)
+│   │   └── server.go                 #   PaymentService gRPC server
+│   └── rail/
+│       ├── adapter.go                #   Strategy interface (RailAdapter) + typed FailureClass
+│       ├── registry.go               #   Singleton Registry + Factory for pluggable rails
+│       ├── circuit_breaker.go        #   Per-rail Circuit Breaker (CLOSED / OPEN / HALF_OPEN) + EWMA
+│       ├── router.go                 #   Smart Router (Filter -> Score -> Select)
+│       ├── bank_mock.go              #   Concrete Strategy: Banking API + Hosted Bank Page
+│       ├── stablecoin_mock.go        #   Concrete Strategy: Stablecoin (USDC_BASE, USDC_SOL)
+│       └── server.go                 #   RailService gRPC server
+├── buf.yaml & buf.gen.yaml           # Buf linting & on-demand code generation
+├── .golangci.yml                     # Strict static analysis (errcheck, exhaustive, sqlclosecheck, etc.)
+├── entrypoint.sh                     # Multi-role PID-1 entrypoint (`server` | `worker` | `migrate`)
+├── Dockerfile                        # Multi-stage build (runs `buf generate` + builds all 3 binaries)
+├── docker-compose.yml                # Postgres 16, Redis 7, Kafka KRaft, one-shot migrate, server, worker
+└── Makefile                          # Common dev targets (up, proto, mocks, migrate-up, test, lint, build)
 ```
 
 ---
 
-## 2. How the Tables Fit Together (Simple Mental Model)
-
-If the tables feel overwhelming, group them into **3 simple buckets**:
+## 2. How the Tables Fit Together (3-Bucket Mental Model)
 
 ### Bucket A — The Money (Double-Entry Ledger) — *"Who owns how much?"*
-1. **`assets`**: Dictionary of currencies/tokens (`USD`, `EUR`, `USDC_BASE`) and their decimal places.
-2. **`accounts`**: Buckets of money (`user:u1:available:USD`, `user:u1:pending:USD`, `rail:bank:clearing:USD`).
-3. **`account_balances`**: Current cached balance of each account (so we don't `SUM()` millions of rows on every read).
-4. **`journal_entries`**: One immutable receipt per money movement (e.g., *"Reserved $100"*, *"Moved $100 to USDC"*).
-5. **`postings`**: The individual `DEBIT` and `CREDIT` lines inside a journal entry. Always sums to zero!
+1. **`assets`**: Dictionary of currencies/tokens (`USD`, `EUR`, `INR`, `USDC_BASE`, `USDC_SOL`) and decimals.
+2. **`accounts`**: Buckets of money (`user:u1:available:USD`, `hold:...:pending:USD`, `rail:bank:settlement:USD`).
+3. **`account_balances`**: Materialized O(1) balance rows locked in ascending `account_id` order (`FOR UPDATE`).
+4. **`journal_entries`**: One immutable receipt per money movement (`RESERVE`, `SETTLEMENT`, `REVERSAL`, `DEPOSIT`).
+5. **`postings`**: Individual `DEBIT` and `CREDIT` lines; PostgreSQL `DEFERRABLE` trigger enforces $\sum \text{DEBIT} = \sum \text{CREDIT}$ per asset at `COMMIT`.
 
-### Bucket B — The Business Workflow (Payments) — *"What is the user trying to do and where is it stuck?"*
-6. **`quotes`**: Locked FX rate for cross-border payments (expires after e.g. 60s).
-7. **`payments`**: The single top-level order (`CREATED` → `FUNDS_RESERVED` → `SUBMITTED_TO_RAIL` → `COMPLETED` / `FAILED`).
-8. **`payment_legs`**: The individual hops of a payment (e.g., Leg 1: Bank → Us, Leg 2: Us → USDC Chain, Leg 3: Chain → Recipient Bank). Each hop creates its own `journal_entry`.
-9. **`payment_status_history`**: Audit trail of every status change on a payment.
+### Bucket B — The Business Workflow (Payments) — *"What is the user doing and what is its status?"*
+6. **`quotes`**: Locked FX rate & fee quote for cross-border payments.
+7. **`payments`**: Top-level order with optimistic locking and explicit Finite State Machine (`CREATED` → `FUNDS_RESERVED` → `SUBMITTED_TO_RAIL` → `COMPLETED` / `FAILED`).
+8. **`payment_legs`**: Individual hops of a payment (or failover attempts across backup rails).
+9. **`payment_status_history`**: Immutable audit log of every payment status transition.
 
 ### Bucket C — Reliability Glue — *"Never double-charge, never lose an event"*
-10. **`idempotency_keys`**: Prevents duplicate API retries (paired with Redis lock for instant concurrency control).
-11. **`outbox_events`**: Events written in the *same DB transaction* as ledger/payment updates, then relayed reliably to **Kafka**.
-12. **`inbox_events`**: Deduplicates incoming webhooks from banks/blockchains.
+10. **`idempotency_keys`**: Durable replay store paired with Redis fast-path distributed locks.
+11. **`outbox_events`**: Written in the same DB transaction as ledger/payment changes; relayed to **Kafka** by `cmd/worker` via `FOR UPDATE SKIP LOCKED`.
+12. **`inbox_events`**: Deduplicates incoming provider webhooks in `internal/webhook/`.
 
 ---
 
@@ -73,11 +101,11 @@ If the tables feel overwhelming, group them into **3 simple buckets**:
 
 | Pattern | Where Used | Why It Exists Here |
 | :--- | :--- | :--- |
-| **Strategy** | `rail.RailAdapter` (`MockBankAdapter`, `MockStablecoinAdapter`, future ACH/SEPA/Solana) | Swap or add any bank API, hosted bank page, or blockchain rail without touching core orchestrator code. |
-| **Factory** | `rail.AdapterFactory` (`RegisterFactory` + `Build`) | Construct configured rail adapters dynamically from config/env by rail type (`BANK_API`, `BANK_HOSTED_PAGE`, `STABLECOIN`). |
-| **Singleton** | `rail.GlobalRegistry()` & `logger.Default()` | Single thread-safe registry of active rails and unified structured logger across the process. |
-| **Repository + Unit of Work** | `store.TxManager` + `ledger.Repo` + `payment.Repo` | Ensures `payments.status` update + `journal_entries`/`postings` + `outbox_events` commit in **one atomic PostgreSQL transaction**. |
-| **State Machine** | `payment.StateMachine` | Enforces legal payment transitions (`CREATED -> FUNDS_RESERVED -> SUBMITTED_TO_RAIL -> COMPLETED`) and rejects invalid jumps. |
-| **Circuit Breaker** | `rail.CircuitBreaker` | Automatically stops routing traffic to a failing bank/chain (`CLOSED -> OPEN -> HALF_OPEN`) and probes for recovery. |
-| **Chain of Responsibility / Middleware** | `api.Chain` (RequestID → Logger → Recovery → Idempotency) | Clean cross-cutting concerns on every HTTP request. |
-| **Transactional Outbox** | `outbox.Relay` (`SKIP LOCKED` → Kafka) | Guarantees **at-least-once** event delivery to Kafka with zero dual-write inconsistency. |
+| **Strategy** | `rail.RailAdapter` (`MockBankAdapter`, `MockStablecoinAdapter`) | Plug in any bank API, hosted bank page, or stablecoin chain without changing orchestrator logic. |
+| **Factory** | `rail.AdapterFactory` (`RegisterFactory` + `BuildAndRegister`) | Construct configured rail adapters dynamically by `RailType`. |
+| **Singleton** | `rail.GlobalRegistry()`, `logger.Default()`, `config.GetConfig()`, `health.DefaultMetrics()` | Thread-safe process-wide singletons for registries, logger, config, and Prometheus collectors. |
+| **Unit of Work + SRP Repos** | `store.TxManager` (`WithinTx`) + 1 `repo.go` per table | Every repo owns strictly one table while multi-table mutations commit atomically in one PostgreSQL transaction. |
+| **State Machine** | `payments.ValidateTransition` | Enforces legal payment lifecycle transitions and blocks invalid state jumps. |
+| **Circuit Breaker** | `rail.CircuitBreaker` | Automatically shifts traffic away from failing banks/chains (`CLOSED -> OPEN -> HALF_OPEN`). |
+| **Interceptor Chain** | `grpcserver` (`Recovery -> Zap/Prometheus -> JWT -> Idempotency`) | Clean cross-cutting concerns across all gRPC services. |
+| **Transactional Outbox** | `outbox.Relay` (`cmd/worker` → Kafka) | Guarantees at-least-once event delivery with zero dual-write risk and independent worker scaling. |

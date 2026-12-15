@@ -9,9 +9,8 @@ import (
 	"time"
 
 	"github.com/ndhaka007/payments/internal/auth"
+	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/idempotency"
-	"github.com/ndhaka007/payments/internal/ledger"
-	"github.com/ndhaka007/payments/internal/payment"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -38,18 +37,23 @@ func RecoveryInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
-// LoggingInterceptor logs every gRPC call with method, latency, and status code using Zap.
+// LoggingInterceptor logs every gRPC call with Zap and records Prometheus latency/count metrics.
 func LoggingInterceptor() grpc.UnaryServerInterceptor {
 	log := logger.Default().With(zap.String("component", "grpc"))
+	metrics := health.DefaultMetrics()
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()
 		resp, err := handler(ctx, req)
+		elapsed := time.Since(start)
 		st, _ := status.FromError(err)
+
+		metrics.GRPCRequestsTotal.WithLabelValues(info.FullMethod, st.Code().String()).Inc()
+		metrics.GRPCRequestDuration.WithLabelValues(info.FullMethod).Observe(elapsed.Seconds())
 
 		log.Info("grpc request",
 			zap.String("method", info.FullMethod),
 			zap.String("code", st.Code().String()),
-			zap.Int64("latency_ms", time.Since(start).Milliseconds()),
+			zap.Int64("latency_ms", elapsed.Milliseconds()),
 		)
 		return resp, err
 	}
@@ -82,9 +86,9 @@ func JWTAuthInterceptor(jwtMgr *auth.JWTManager, requireAuth bool) grpc.UnarySer
 }
 
 var mutatingMethods = map[string]bool{
-	"/payments.v1.PaymentsService/CreateAccount": true,
-	"/payments.v1.PaymentsService/Deposit":       true,
-	"/payments.v1.PaymentsService/CreatePayment": true,
+	"/ledger.v1.LedgerService/CreateAccount":  true,
+	"/ledger.v1.LedgerService/Deposit":        true,
+	"/payment.v1.PaymentService/CreatePayment": true,
 }
 
 // IdempotencyInterceptor enforces `idempotency-key` metadata on mutating gRPC methods.
@@ -133,27 +137,5 @@ func IdempotencyInterceptor(store idempotency.Store, ttl time.Duration) grpc.Una
 		respBytes, _ := json.Marshal(resp)
 		_ = store.Complete(ctx, tenantID, info.FullMethod, key, int(codes.OK), respBytes)
 		return resp, nil
-	}
-}
-
-// MapDomainError converts internal domain errors to canonical gRPC status codes.
-func MapDomainError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := status.FromError(err); ok {
-		return err
-	}
-	switch {
-	case errors.Is(err, ledger.ErrInsufficientFunds):
-		return status.Error(codes.FailedPrecondition, err.Error())
-	case errors.Is(err, ledger.ErrAccountNotFound), errors.Is(err, payment.ErrPaymentNotFound):
-		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, ledger.ErrUnbalancedEntry), errors.Is(err, ledger.ErrInvalidAmount), errors.Is(err, payment.ErrInvalidTransition):
-		return status.Error(codes.InvalidArgument, err.Error())
-	case errors.Is(err, payment.ErrOptimisticLockFail):
-		return status.Error(codes.Aborted, err.Error())
-	default:
-		return status.Error(codes.Internal, err.Error())
 	}
 }

@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package rail.v1;
+
+option go_package = "github.com/ndhaka007/payments/gen/rail/v1;railv1";
+
+// RailService exposes registered bank and stablecoin rails and their capabilities.
+service RailService {
+  rpc ListRails(ListRailsRequest) returns (ListRailsResponse);
+}
+
+message ListRailsRequest {}
+
+message RailCapability {
+  string rail_id = 1;
+  string rail_type = 2;
+  repeated string supported_assets = 3;
+  bool supports_payin = 4;
+  bool supports_payout = 5;
+  bool supports_hosted_redirect = 6;
+  string settlement_model = 7;
+}
+
+message ListRailsResponse {
+  repeated RailCapability rails = 1;
+}

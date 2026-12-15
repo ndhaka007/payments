@@ -1,0 +1,13 @@
+# Generated code (generated on demand via `make proto` and `make mocks`)
+gen/
+**/mocks/
+
+# Compiled binaries
+bin/
+build/
+
+# Local environment & OS files
+.env
+.env.*
+*.log
+.DS_Store

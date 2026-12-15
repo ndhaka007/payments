@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package common.v1;
+
+option go_package = "github.com/ndhaka007/payments/gen/common/v1;commonv1";
+
+// Money represents an exact amount in smallest atomic units (minor units).
+// Floating-point numbers are never used.
+message Money {
+  string amount = 1; // Exact integer string, e.g. "10000" for $100.00 USD
+  string asset = 2;  // Asset code, e.g. "USD", "EUR", "USDC_BASE"
+}
+
+// Destination describes a bank account or blockchain wallet target.
+message Destination {
+  string type = 1; // ACH | IBAN | UPI | WALLET_EVM | WALLET_SOL
+  string account_number = 2;
+  string routing_number = 3;
+  string iban = 4;
+  string wallet_address = 5;
+  string beneficiary_name = 6;
+}

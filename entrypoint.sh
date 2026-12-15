@@ -30,7 +30,7 @@ case "${ROLE}" in
     exec /app/payments-worker -config-dir "${CONFIG_DIR}" "$@"
     ;;
   migrate)
-    exec /app/payments-migrate -config-dir "${CONFIG_DIR}" "$@"
+    exec /app/payments-migrate -config-dir "${CONFIG_DIR}" -dir /app/migrations "$@"
     ;;
   *)
     echo "[entrypoint] ERROR: unknown role '${ROLE}'. Expected: server | worker | migrate" >&2

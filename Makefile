@@ -10,16 +10,16 @@ logs:
 	docker compose logs -f server worker
 
 migrate-up:
-	go run ./cmd/migrate -cmd up
+	go run ./cmd/migrate up
 
 migrate-down:
-	go run ./cmd/migrate -cmd down
+	go run ./cmd/migrate down
 
 migrate-status:
-	go run ./cmd/migrate -cmd status
+	go run ./cmd/migrate status
 
 proto:
-	buf generate
+	@if command -v buf >/dev/null 2>&1; then buf generate; else go run github.com/bufbuild/buf/cmd/buf@v1.47.2 generate; fi
 
 mocks:
 	go generate ./...

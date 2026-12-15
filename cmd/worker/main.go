@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/ndhaka007/payments/configs"
+	"github.com/ndhaka007/payments/internal/config"
 	"github.com/ndhaka007/payments/internal/outbox"
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/logger"
@@ -20,7 +20,7 @@ func main() {
 	configDir := flag.String("config-dir", "configs", "directory containing TOML config files")
 	flag.Parse()
 
-	cfg, err := configs.Load(*configDir)
+	cfg, err := config.Load(*configDir)
 	if err != nil {
 		panic("worker: load config: " + err.Error())
 	}
