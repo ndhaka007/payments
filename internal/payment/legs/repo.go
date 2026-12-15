@@ -15,6 +15,8 @@ type Repository interface {
 	Create(ctx context.Context, leg Entity) error
 	UpdateStatus(ctx context.Context, legID, status, railTxID, failureCode string) error
 	ListByPaymentID(ctx context.Context, paymentID string) ([]Entity, error)
+	FindByExternalRef(ctx context.Context, externalRef string) (Entity, error)
+	ListByStatus(ctx context.Context, status string, limit int) ([]Entity, error)
 }
 
 type Repo struct {
@@ -51,4 +53,16 @@ func (r *Repo) ListByPaymentID(ctx context.Context, paymentID string) ([]Entity,
 		return nil, err
 	}
 	return out, nil
+}
+
+func (r *Repo) FindByExternalRef(ctx context.Context, externalRef string) (Entity, error) {
+	var leg Entity
+	err := store.DB(ctx, r.db).Where("external_ref = ?", externalRef).First(&leg).Error
+	return leg, err
+}
+
+func (r *Repo) ListByStatus(ctx context.Context, status string, limit int) ([]Entity, error) {
+	var out []Entity
+	err := store.DB(ctx, r.db).Where("status = ?", status).Order("created_at ASC").Limit(limit).Find(&out).Error
+	return out, err
 }

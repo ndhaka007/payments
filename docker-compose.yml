@@ -98,5 +98,26 @@ services:
       DATABASE_URL: "postgres://payments:payments_secret@postgres:5432/payments?sslmode=disable"
       KAFKA_BROKERS: "kafka:9092"
 
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: payments-prometheus
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9091:9090"
+    depends_on:
+      - server
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: payments-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/ledger"
 	"github.com/ndhaka007/payments/internal/ledger/account"
 	"github.com/ndhaka007/payments/internal/ledger/posting"
@@ -338,6 +339,7 @@ func (c *Core) settle(ctx context.Context, p *payments.Entity, leg legs.Entity, 
 		}
 		p.Status = targetStatus
 		p.DestRailID = leg.RailID
+		health.DefaultMetrics().PaymentsTotal.WithLabelValues(string(p.Status), p.SourceAsset, p.DestAsset).Inc()
 
 		if c.outbox != nil {
 			return c.outbox.Enqueue(txCtx, "PAYMENT", p.ID, "payment.completed", map[string]any{
@@ -385,6 +387,7 @@ func (c *Core) compensate(ctx context.Context, p *payments.Entity, pendingAccID,
 		}
 		p.Status = payments.StatusFailed
 		p.FailureReason = reason
+		health.DefaultMetrics().PaymentsTotal.WithLabelValues(string(p.Status), p.SourceAsset, p.DestAsset).Inc()
 
 		if c.outbox != nil {
 			return c.outbox.Enqueue(txCtx, "PAYMENT", p.ID, "payment.failed", map[string]any{
@@ -438,4 +441,89 @@ func (c *Core) Get(ctx context.Context, paymentID string) (Details, error) {
 		return Details{}, err
 	}
 	return Details{Payment: p, Legs: l}, nil
+}
+
+// HandleRailEvent processes an asynchronous webhook or polled status event from any rail.
+// Settles the payment on SETTLED or runs compensation saga on FAILED / NOT_FOUND.
+func (c *Core) HandleRailEvent(ctx context.Context, ev rail.Event) error {
+	leg, err := c.legs.FindByExternalRef(ctx, ev.ExternalRef)
+	if err != nil {
+		return fmt.Errorf("payment.HandleRailEvent leg lookup (%s): %w", ev.ExternalRef, err)
+	}
+
+	p, err := c.payments.GetByID(ctx, leg.PaymentID)
+	if err != nil {
+		return err
+	}
+	// Already terminal — safe idempotent no-op.
+	if p.Status == payments.StatusCompleted || p.Status == payments.StatusFailed || p.Status == payments.StatusReversed {
+		return nil
+	}
+
+	pendingAcc, err := c.ledger.Accounts.GetOrCreateSystem(ctx, account.CreateInput{
+		TenantID:       p.TenantID,
+		Code:           fmt.Sprintf("hold:%s:pending:%s", p.SourceAccountID, p.SourceAsset),
+		AssetCode:      p.SourceAsset,
+		AccountType:    account.TypeLiability,
+		AllowOverdraft: false,
+	})
+	if err != nil {
+		return err
+	}
+
+	switch ev.Type {
+	case "SETTLED":
+		c.log.Info("async rail settlement event received",
+			zap.String("payment_id", p.ID), zap.String("rail_id", ev.RailID), zap.String("tx_id", ev.RailTxID))
+		return c.settle(ctx, &p, leg, rail.SubmissionResult{RailTxID: ev.RailTxID, Status: "SETTLED"}, pendingAcc.ID)
+
+	case "FAILED", "NOT_FOUND":
+		c.log.Warn("async rail failure event received; compensating",
+			zap.String("payment_id", p.ID), zap.String("rail_id", ev.RailID), zap.String("reason", ev.Reason))
+		_ = c.legs.UpdateStatus(ctx, leg.ID, "FAILED", ev.RailTxID, ev.Type)
+		reason := ev.Reason
+		if reason == "" {
+			reason = "rail reported " + ev.Type
+		}
+		return c.compensate(ctx, &p, pendingAcc.ID, reason)
+
+	default:
+		return nil
+	}
+}
+
+// PollUnknownLegs queries rails for legs stuck in STATUS_UNKNOWN (ambiguous 504 timeouts)
+// and resolves them via HandleRailEvent without risking double payouts.
+func (c *Core) PollUnknownLegs(ctx context.Context, registry *rail.Registry, limit int) (int, error) {
+	unknown, err := c.legs.ListByStatus(ctx, "STATUS_UNKNOWN", limit)
+	if err != nil {
+		return 0, err
+	}
+
+	resolved := 0
+	for _, leg := range unknown {
+		adapter, ok := registry.Get(leg.RailID)
+		if !ok {
+			continue
+		}
+		st, err := adapter.GetTransferStatus(ctx, leg.ExternalRef)
+		if err != nil {
+			c.log.Warn("status poll failed for unknown leg", zap.String("leg_id", leg.ID), zap.Error(err))
+			continue
+		}
+		if st.Status == "SETTLED" || st.Status == "FAILED" || st.Status == "NOT_FOUND" {
+			if err := c.HandleRailEvent(ctx, rail.Event{
+				RailID:      leg.RailID,
+				ExternalRef: leg.ExternalRef,
+				RailTxID:    st.RailTxID,
+				Type:        st.Status,
+				Reason:      st.Reason,
+			}); err != nil {
+				c.log.Error("failed to resolve polled leg", zap.String("leg_id", leg.ID), zap.Error(err))
+				continue
+			}
+			resolved++
+		}
+	}
+	return resolved, nil
 }

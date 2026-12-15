@@ -25,6 +25,7 @@ import (
 	"github.com/ndhaka007/payments/internal/payment/history"
 	"github.com/ndhaka007/payments/internal/payment/legs"
 	"github.com/ndhaka007/payments/internal/payment/payments"
+	"github.com/ndhaka007/payments/internal/quote"
 	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/internal/webhook"
@@ -113,6 +114,8 @@ func main() {
 		txMgr,
 	)
 
+	quoteCore := quote.NewCore(quote.NewRepo(db), quote.StaticRateProvider{}, 60*time.Second, 50)
+
 	idemStore := idempotency.NewHybridStore(db, rdb)
 	jwtMgr := auth.NewJWTManager(cfg.Auth.JWTIssuer, cfg.Auth.JWTSecret, time.Duration(cfg.Auth.JWTTTLMinutes)*time.Minute)
 
@@ -121,6 +124,7 @@ func main() {
 	grpcSrv := grpcserver.New(
 		ledger.NewServer(ledgerCore),
 		payment.NewServer(paymentCore),
+		quote.NewServer(quoteCore),
 		rail.NewServer(registry),
 		healthCore,
 		jwtMgr,
@@ -131,7 +135,7 @@ func main() {
 
 	httpMux := http.NewServeMux()
 	health.NewServer(healthCore).RegisterRoutes(httpMux)
-	webhook.NewHandler(webhook.NewRepo(db), registry).RegisterRoutes(httpMux)
+	webhook.NewHandler(webhook.NewRepo(db), registry, paymentCore).RegisterRoutes(httpMux)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.HTTPAddr,

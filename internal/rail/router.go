@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"go.uber.org/zap"
 )
@@ -124,14 +125,17 @@ func (r *SmartRouter) Route(ctx context.Context, req RouteRequest) ([]RouteCandi
 	return candidates, nil
 }
 
-// RecordOutcome feeds execution results back into the rail's circuit breaker and EWMA metrics.
+// RecordOutcome feeds execution results back into the rail's circuit breaker, EWMA metrics, and Prometheus.
 func (r *SmartRouter) RecordOutcome(_ context.Context, railID string, success bool, latency time.Duration) {
 	cb := r.breakerFor(railID)
+	outcome := "success"
 	if success {
 		cb.RecordSuccess(latency)
 	} else {
+		outcome = "failure"
 		cb.RecordFailure(latency)
 	}
+	health.DefaultMetrics().RailRequestsTotal.WithLabelValues(railID, outcome).Inc()
 	state, sr, _ := cb.Snapshot()
 	r.log.Debug("recorded rail outcome",
 		zap.String("rail_id", railID),

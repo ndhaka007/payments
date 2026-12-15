@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package quote.v1;
+
+option go_package = "github.com/ndhaka007/payments/gen/quote/v1;quotev1";
+
+import "common/v1/money.proto";
+
+// QuoteService locks TTL-bound FX rates & fee breakdowns for cross-border payments.
+service QuoteService {
+  rpc CreateQuote(CreateQuoteRequest) returns (QuoteResponse);
+  rpc GetQuote(GetQuoteRequest) returns (QuoteResponse);
+}
+
+message CreateQuoteRequest {
+  common.v1.Money source = 1;
+  string dest_asset = 2;
+}
+
+message GetQuoteRequest {
+  string quote_id = 1; // VARCHAR(14)
+}
+
+message QuoteResponse {
+  string id = 1;
+  string tenant_id = 2;
+  string source_asset = 3;
+  string dest_asset = 4;
+  string source_amount = 5;
+  string dest_amount = 6;
+  string exchange_rate = 7;
+  string fee_amount = 8;
+  string fee_asset = 9;
+  string status = 10;
+  string expires_at_rfc3339 = 11;
+}

@@ -6,16 +6,28 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/ndhaka007/payments/internal/config"
+	"github.com/ndhaka007/payments/internal/ledger"
+	"github.com/ndhaka007/payments/internal/ledger/account"
+	"github.com/ndhaka007/payments/internal/ledger/journal"
+	"github.com/ndhaka007/payments/internal/ledger/posting"
 	"github.com/ndhaka007/payments/internal/outbox"
+	"github.com/ndhaka007/payments/internal/payment"
+	"github.com/ndhaka007/payments/internal/payment/history"
+	"github.com/ndhaka007/payments/internal/payment/legs"
+	"github.com/ndhaka007/payments/internal/payment/payments"
+	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
-// Dedicated background worker binary for independent horizontal scaling.
-// Polls PostgreSQL outbox_events via SELECT ... FOR UPDATE SKIP LOCKED and publishes to Kafka.
+// Dedicated background worker binary for independent horizontal scaling:
+//  1. Outbox Relay: polls PostgreSQL outbox_events (SKIP LOCKED) -> Kafka.
+//  2. Ambiguous-Leg Status Poller: resolves STATUS_UNKNOWN legs via GetTransferStatus.
 func main() {
 	configDir := flag.String("config-dir", "configs", "directory containing TOML config files")
 	flag.Parse()
@@ -41,18 +53,66 @@ func main() {
 	}
 	defer func() { _ = sqlDB.Close() }()
 
-	kafkaPub := outbox.NewKafkaPublisher(cfg.Kafka.Brokers, cfg.Kafka.Topic)
-	defer func() { _ = kafkaPub.Close() }()
+	// Register rails so the ambiguous-leg poller can query GetTransferStatus
+	registry := rail.GlobalRegistry()
+	registry.RegisterFactory(rail.RailTypeBankAPI, rail.NewMockBankAdapter)
+	registry.RegisterFactory(rail.RailTypeBankHostedPage, rail.NewMockBankAdapter)
+	registry.RegisterFactory(rail.RailTypeStablecoin, rail.NewMockStablecoinAdapter)
+	for _, rc := range []rail.AdapterConfig{
+		{RailID: "bank_ach_primary", RailType: rail.RailTypeBankAPI, Assets: []string{"USD"}, Priority: 10},
+		{RailID: "bank_ach_backup", RailType: rail.RailTypeBankAPI, Assets: []string{"USD"}, Priority: 5},
+		{RailID: "bank_hosted_eu_sepa", RailType: rail.RailTypeBankHostedPage, Assets: []string{"EUR", "INR"}, Priority: 10},
+		{RailID: "stable_usdc_base", RailType: rail.RailTypeStablecoin, Assets: []string{"USDC_BASE"}, Priority: 10},
+		{RailID: "stable_usdc_sol", RailType: rail.RailTypeStablecoin, Assets: []string{"USDC_SOL"}, Priority: 8},
+	} {
+		_, _ = registry.BuildAndRegister(rc)
+	}
 
-	relay := outbox.NewRelay(db, kafkaPub, cfg.OutboxPollInterval(), cfg.Outbox.BatchSize)
-	log.Info("starting payments outbox worker",
-		zap.String("env", cfg.App.Env),
-		zap.Strings("kafka_brokers", cfg.Kafka.Brokers),
-		zap.String("kafka_topic", cfg.Kafka.Topic),
+	txMgr := store.NewGormTxManager(db)
+	ledgerCore := ledger.NewCore(account.NewRepo(db), journal.NewRepo(db), posting.NewRepo(db), txMgr)
+	paymentCore := payment.NewCore(
+		payments.NewCore(payments.NewRepo(db)),
+		legs.NewCore(legs.NewRepo(db)),
+		history.NewRepo(db),
+		ledgerCore,
+		rail.NewSmartRouter(registry),
+		outbox.NewGormWriter(db),
+		txMgr,
 	)
 
-	if err := relay.Run(ctx); err != nil {
-		log.Error("outbox worker exited with error", zap.Error(err))
+	kafkaPub := outbox.NewKafkaPublisher(cfg.Kafka.Brokers, cfg.Kafka.Topic)
+	defer func() { _ = kafkaPub.Close() }()
+	relay := outbox.NewRelay(db, kafkaPub, cfg.OutboxPollInterval(), cfg.Outbox.BatchSize)
+
+	g, gCtx := errgroup.WithContext(ctx)
+
+	// Worker 1: Transactional Outbox -> Kafka Relay
+	g.Go(func() error {
+		return relay.Run(gCtx)
+	})
+
+	// Worker 2: Ambiguous STATUS_UNKNOWN Leg Poller
+	g.Go(func() error {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		log.Info("ambiguous-leg status poller started")
+		for {
+			select {
+			case <-gCtx.Done():
+				return nil
+			case <-ticker.C:
+				resolved, err := paymentCore.PollUnknownLegs(gCtx, registry, 20)
+				if err != nil {
+					log.Warn("ambiguous-leg poll error", zap.Error(err))
+				} else if resolved > 0 {
+					log.Info("resolved ambiguous legs", zap.Int("count", resolved))
+				}
+			}
+		}
+	})
+
+	if err := g.Wait(); err != nil {
+		log.Error("worker exited with error", zap.Error(err))
 		os.Exit(1)
 	}
 }

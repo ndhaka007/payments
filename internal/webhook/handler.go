@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,20 +11,25 @@ import (
 	"go.uber.org/zap"
 )
 
-// Handler exposes ONLY the raw HTTP endpoints that cannot be gRPC:
-//   - GET  /healthz                       (Kubernetes HTTP liveness probe)
-//   - POST /v1/webhooks/rails/{rail_id}   (External bank/chain HTTP webhook ingress)
-type Handler struct {
-	repo     Repository
-	registry *rail.Registry
-	log      *zap.Logger
+// EventDispatcher processes normalized, inbox-deduplicated rail events (implemented by payment.Core).
+type EventDispatcher interface {
+	HandleRailEvent(ctx context.Context, ev rail.Event) error
 }
 
-func NewHandler(repo Repository, registry *rail.Registry) *Handler {
+// Handler exposes external bank/chain HTTP webhook ingress with inbox deduplication.
+type Handler struct {
+	repo       Repository
+	registry   *rail.Registry
+	dispatcher EventDispatcher
+	log        *zap.Logger
+}
+
+func NewHandler(repo Repository, registry *rail.Registry, dispatcher EventDispatcher) *Handler {
 	return &Handler{
-		repo:     repo,
-		registry: registry,
-		log:      logger.Default().With(zap.String("component", "webhook")),
+		repo:       repo,
+		registry:   registry,
+		dispatcher: dispatcher,
+		log:        logger.Default().With(zap.String("component", "webhook")),
 	}
 }
 
@@ -63,6 +69,14 @@ func (h *Handler) HandleRailWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if !inserted {
 			continue // Duplicate provider webhook ignored
+		}
+		if h.dispatcher != nil {
+			if err := h.dispatcher.HandleRailEvent(r.Context(), ev); err != nil {
+				h.log.Error("failed to dispatch rail webhook event",
+					zap.String("rail_id", railID), zap.String("external_ref", ev.ExternalRef), zap.Error(err))
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "event processing failed"})
+				return
+			}
 		}
 		processed++
 	}

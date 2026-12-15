@@ -72,6 +72,7 @@ func (c *Core) RegisterGRPC(srv *grpc.Server) {
 	h.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	h.SetServingStatus("ledger.v1.LedgerService", healthpb.HealthCheckResponse_SERVING)
 	h.SetServingStatus("payment.v1.PaymentService", healthpb.HealthCheckResponse_SERVING)
+	h.SetServingStatus("quote.v1.QuoteService", healthpb.HealthCheckResponse_SERVING)
 	h.SetServingStatus("rail.v1.RailService", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(srv, h)
 }

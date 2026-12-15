@@ -1,33 +1,118 @@
 # Payments & Double-Entry Ledger Engine
 
-Extensible Go payments platform supporting **domestic banking rails**, **hosted bank pages**, **stablecoin rails**, and **cross-border payments** backed by an immutable **double-entry bookkeeping ledger**.
+An extensible, production-ready Go payments platform supporting **domestic banking rails**, **hosted bank payment pages**, **stablecoin networks**, and **cross-border payments**—backed by an immutable **double-entry bookkeeping ledger**.
+
+---
+
+## What It Does
+
+This platform decouples **core accounting** from **external money movement**:
+
+1. **Tracks every cent/token in an immutable double-entry ledger** where every transaction is balanced ($\sum \text{DEBIT} = \sum \text{CREDIT}$ per asset) and enforced at both the Go and PostgreSQL trigger levels.
+2. **Orchestrates multi-step payment lifecycles** using a Finite State Machine and Saga pattern—reserving funds first (two-phase hold), routing to the healthiest payment rail, settling on confirmation, or automatically releasing funds on failure.
+3. **Plugs in new banks or blockchains without touching core code** via a standardized `RailAdapter` Strategy + Factory + Singleton Registry, with a Smart Router and per-rail Circuit Breakers to maximize payment success rates.
+4. **Bridges cross-border corridors** (e.g., Fiat `USD` → Stablecoin `USDC_BASE` → Fiat `EUR`/`INR`) with locked FX quotes (`QuoteService`) and multi-asset Treasury FX pool postings.
+
+---
+
+## Features Out of the Box
+
+### Financial Integrity & Double-Entry Ledger
+- **Strict Zero-Sum Bookkeeping:** Enforced in Go (`posting.ValidateBalanced`) and at PostgreSQL `COMMIT` time via a `DEFERRABLE INITIALLY DEFERRED` constraint trigger.
+- **Exact Minor-Unit Math:** Zero floating-point arithmetic anywhere—uses `NUMERIC(38,0)` + `big.Int` (`pkg/types.BigInt`) for balances/postings and `shopspring/decimal` for FX quotes.
+- **Append-Only Auditability:** `journal_entries` and `postings` are immutable; corrections and refunds post offsetting reversal entries linked via `reverses_entry_id`.
+- **Deadlock-Free Concurrency:** Account rows are locked in ascending lexicographical `account_id` order (`SELECT ... FOR UPDATE`), with overdraft protection and optimistic locking on payments.
+- **Compact `VARCHAR(14)` Entity IDs:** Cryptographically random base62 prefixed IDs (`ac_`, `py_`, `lg_`, `je_`, `qt_`) generated application-side for deterministic rail propagation.
+
+### Extensible Rails & Smart Routing
+- **Pluggable Rail Architecture:** Implement one `RailAdapter` interface and register a factory to add any bank API, hosted bank redirect page (Open Banking / UPI), or stablecoin chain.
+- **Smart Rail Router:** `Filter → Score → Select` using sliding-window EWMA success rate, fee, latency, and priority.
+- **Per-Rail Circuit Breakers:** Automatic `CLOSED → OPEN → HALF_OPEN` protection that shifts traffic to backup rails during bank/RPC outages.
+- **Double-Payout-Safe Failover:** Auto-fails over immediately on definitive pre-execution errors (`503`/`429`), compensates on business rejections, and escalates ambiguous `504`/network timeouts to `STATUS_UNKNOWN` for safe background polling (`PollUnknownLegs`).
+- **Pre-Wired Sandbox Rails:** Primary & backup US Bank ACH rails, EU/IN Hosted Bank Page rail, and `USDC_BASE` / `USDC_SOL` stablecoin rails.
+
+### Cross-Border FX & Async Lifecycle
+- **FX Quote Engine (`QuoteService`):** Locks TTL-bound exchange rates and platform fees (bps) with single-use atomic consumption.
+- **Async Webhook Settlement:** Deduplicated via `inbox_events`, automatically advancing pending payments to `COMPLETED` or running compensation rollback on failure.
+
+### Production Reliability, Security & Observability
+- **Defense-in-Depth Idempotency:** Redis fast-path distributed locks + PostgreSQL durable replay store with SHA-256 payload mismatch detection and **transparent protobuf replay** on gRPC retries.
+- **Transactional Outbox → Kafka:** Events are committed in the same DB transaction as ledger/payment mutations and relayed to Apache Kafka by an independently scalable `cmd/worker` binary (`FOR UPDATE SKIP LOCKED` + exponential backoff).
+- **JWT Auth & Ozzo Validation:** `golang-jwt/jwt/v5` unary interceptor extracting verified `tenant_id`/`actor_id`, plus co-located `ozzo-validation` rules under every entity.
+- **Health Probes & Prometheus/Grafana Metrics:** Built-in `GET /healthz`, `GET /readyz` (PostgreSQL + Redis checks), gRPC `grpc.health.v1.Health`, and `GET /metrics` wired to Prometheus + Grafana in Docker Compose.
+- **Clean Deployment & Scaling:** Modular Protobuf/gRPC (`buf`, `gen/` gitignored), Goose v3 Go migrations (`cmd/migrate`), layered Koanf TOML configs (`base.toml` → `{local,staging,prod}.toml` → `PAYMENTS_*` env), Zap structured logging, `mockgen` directives, `.golangci.yml`, and a PID-1 multi-role `entrypoint.sh` (`server` | `worker` | `migrate`).
+
+---
 
 ## Documentation
 - [docs/TECH_SPEC_V1.md](docs/TECH_SPEC_V1.md) — **Version 1.0 Technical Specification** (architecture, double-entry ledger, schema, rail adapters, smart router, cross-border flows, best practices).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Strict SRP vertical-slice repo layout, 3-bucket table mental model, and LLD patterns.
 
-## Tech Stack
-- **Go 1.23** + **Modular Protobuf / gRPC** (`buf`, `gen/` gitignored and generated on demand)
-- **PostgreSQL 16** + **GORM** (unified `Entity` models via `pkg/types`) + **Goose v3** Go migrations (`cmd/migrate`)
-- **Koanf** (layered TOML configs), **Zap** (structured logging), **Ozzo Validation**, **JWT** (`golang-jwt/jwt/v5`)
-- **Prometheus** (`/metrics` for Grafana) + `/healthz` & `/readyz` probes
-- **Redis 7** (fast-path idempotency locks) + **Apache Kafka** (fed via `cmd/worker` Outbox `SKIP LOCKED` relay)
-- **Docker Compose** + multi-role `entrypoint.sh` (`server` | `worker` | `migrate`)
+---
 
-## Quick Start
+## Tech Stack
+- **Language & API:** Go 1.23+, Modular Protobuf v3 / gRPC (`buf`, `gen/` generated on demand)
+- **Database & Migrations:** PostgreSQL 16+, GORM (unified `Entity` models via `pkg/types`), Goose v3 Go migrations (`cmd/migrate`)
+- **Config, Logging, Validation & Auth:** Koanf (layered TOML), Zap, Ozzo Validation, `shopspring/decimal`, JWT (`golang-jwt/jwt/v5`)
+- **Cache, Streaming & Observability:** Redis 7, Apache Kafka (KRaft), Prometheus, Grafana
+- **Containers:** Docker & Docker Compose with multi-role `entrypoint.sh`
+
+---
+
+## Setup & Running Locally
+
+### Prerequisites
+- **Go 1.23+**
+- **Docker & Docker Compose**
+
+### 1. Generate Protobuf / gRPC Stubs
+`gen/` is gitignored and generated on demand via Buf (no local `protoc` required):
+```bash
+make proto
+```
+
+### 2. Run Unit Tests (with Race Detector)
+```bash
+make test
+```
+
+### 3. Boot the Full Stack in Docker
+Starts PostgreSQL, Redis, Kafka, runs Goose Go migrations once (`migrate`), and starts `server`, `worker`, `prometheus`, and `grafana`:
+```bash
+make up
+```
+
+### 4. Local Ports & Endpoints
+
+| Service / Endpoint | URL / Port | Purpose |
+| :--- | :--- | :--- |
+| **gRPC API** (`Ledger`, `Payment`, `Quote`, `Rail`, `Health`) | `localhost:9090` | Primary API (gRPC reflection enabled for `grpcurl` / Postman) |
+| **HTTP Liveness / Readiness** | `http://localhost:8080/healthz` & `/readyz` | Process liveness & PostgreSQL/Redis readiness |
+| **Prometheus Metrics** | `http://localhost:8080/metrics` | Application & gRPC Prometheus scrape endpoint |
+| **Inbound Rail Webhooks** | `POST http://localhost:8080/v1/webhooks/rails/{rail_id}` | External bank/chain webhook ingress |
+| **Prometheus UI** | `http://localhost:9091` | Live metric queries |
+| **Grafana UI** | `http://localhost:3000` | Dashboards (`admin` / `admin`) |
+| **PostgreSQL / Redis / Kafka** | `5432` / `6379` / `9092` | Core infrastructure |
+
+### 5. Useful Commands
 
 ```bash
-# 1. Generate gRPC/Protobuf Go stubs on demand (gen/ is gitignored)
-make proto
+# Inspect or run Goose migrations directly against local Postgres
+make migrate-status
+make migrate-up
+make migrate-down
 
-# 2. Run unit tests with race detector
-make test
+# Run PostgreSQL integration tests (requires Postgres running via Docker)
+docker compose up -d postgres
+go test -v -tags=integration ./internal/ledger/...
 
-# 3. Boot Postgres, Redis, Kafka, run Goose migrations, and start server + worker
-make up
+# Generate gomock mocks & run linter
+make mocks
+make lint
 
-# 4. Check health & Prometheus metrics
-curl -s http://localhost:8080/healthz
-curl -s http://localhost:8080/readyz
-curl -s http://localhost:8080/metrics | head -n 20
+# Build all 3 production binaries locally (bin/payments-{server,worker,migrate})
+make build
+
+# Tear down Docker stack & volumes
+make down
 ```

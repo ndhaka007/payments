@@ -5,6 +5,7 @@ import (
 
 	ledgerv1 "github.com/ndhaka007/payments/gen/ledger/v1"
 	paymentv1 "github.com/ndhaka007/payments/gen/payment/v1"
+	quotev1 "github.com/ndhaka007/payments/gen/quote/v1"
 	railv1 "github.com/ndhaka007/payments/gen/rail/v1"
 	"github.com/ndhaka007/payments/internal/auth"
 	"github.com/ndhaka007/payments/internal/health"
@@ -17,6 +18,7 @@ import (
 func New(
 	ledgerSrv ledgerv1.LedgerServiceServer,
 	paymentSrv paymentv1.PaymentServiceServer,
+	quoteSrv quotev1.QuoteServiceServer,
 	railSrv railv1.RailServiceServer,
 	healthCore *health.Core,
 	jwtMgr *auth.JWTManager,
@@ -35,6 +37,9 @@ func New(
 
 	ledgerv1.RegisterLedgerServiceServer(srv, ledgerSrv)
 	paymentv1.RegisterPaymentServiceServer(srv, paymentSrv)
+	if quoteSrv != nil {
+		quotev1.RegisterQuoteServiceServer(srv, quoteSrv)
+	}
 	railv1.RegisterRailServiceServer(srv, railSrv)
 
 	if healthCore != nil {

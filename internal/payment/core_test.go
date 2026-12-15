@@ -118,6 +118,31 @@ func (m *memLegsRepo) ListByPaymentID(_ context.Context, pid string) ([]legs.Ent
 	defer m.mu.Unlock()
 	return append([]legs.Entity(nil), m.data[pid]...), nil
 }
+func (m *memLegsRepo) FindByExternalRef(_ context.Context, externalRef string) (legs.Entity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, list := range m.data {
+		for _, l := range list {
+			if l.ExternalRef == externalRef {
+				return l, nil
+			}
+		}
+	}
+	return legs.Entity{}, payments.ErrNotFound
+}
+func (m *memLegsRepo) ListByStatus(_ context.Context, status string, _ int) ([]legs.Entity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []legs.Entity
+	for _, list := range m.data {
+		for _, l := range list {
+			if l.Status == status {
+				out = append(out, l)
+			}
+		}
+	}
+	return out, nil
+}
 
 type memAccRepo struct {
 	mu   sync.Mutex

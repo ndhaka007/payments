@@ -25,3 +25,11 @@ func (c *Core) UpdateStatus(ctx context.Context, legID, status, railTxID, failur
 func (c *Core) ListByPaymentID(ctx context.Context, paymentID string) ([]Entity, error) {
 	return c.repo.ListByPaymentID(ctx, paymentID)
 }
+
+func (c *Core) FindByExternalRef(ctx context.Context, externalRef string) (Entity, error) {
+	return c.repo.FindByExternalRef(ctx, externalRef)
+}
+
+func (c *Core) ListByStatus(ctx context.Context, status string, limit int) ([]Entity, error) {
+	return c.repo.ListByStatus(ctx, status, limit)
+}

@@ -15,7 +15,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type outboxRow struct {
+// Entity is the single unified domain & GORM model for `outbox_events`.
+type Entity struct {
 	ID            string     `gorm:"column:id;primaryKey"`
 	AggregateType string     `gorm:"column:aggregate_type"`
 	AggregateID   string     `gorm:"column:aggregate_id"`
@@ -27,7 +28,7 @@ type outboxRow struct {
 	CreatedAt     time.Time  `gorm:"column:created_at"`
 }
 
-func (outboxRow) TableName() string { return "outbox_events" }
+func (Entity) TableName() string { return "outbox_events" }
 
 //go:generate mockgen -source=outbox.go -destination=mocks/mock_outbox.go -package=mocks
 
@@ -50,8 +51,7 @@ func (w *GormWriter) Enqueue(ctx context.Context, aggregateType, aggregateID, ev
 	if err != nil {
 		return fmt.Errorf("outbox.Enqueue marshal: %w", err)
 	}
-	db := store.DB(ctx, w.db)
-	return db.Create(&outboxRow{
+	return store.DB(ctx, w.db).Create(&Entity{
 		ID:            id.NewOutbox(),
 		AggregateType: aggregateType,
 		AggregateID:   aggregateID,
@@ -141,7 +141,7 @@ func (r *Relay) Run(ctx context.Context) error {
 
 func (r *Relay) processBatch(ctx context.Context) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var rows []outboxRow
+		var rows []Entity
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("published_at IS NULL AND next_retry_at <= NOW()").
 			Order("created_at ASC").
@@ -162,7 +162,7 @@ func (r *Relay) processBatch(ctx context.Context) error {
 					zap.Duration("backoff", backoff),
 					zap.Error(pubErr),
 				)
-				_ = tx.Model(&outboxRow{}).Where("id = ?", ev.ID).Updates(map[string]any{
+				_ = tx.Model(&Entity{}).Where("id = ?", ev.ID).Updates(map[string]any{
 					"attempts":      gorm.Expr("attempts + 1"),
 					"next_retry_at": time.Now().UTC().Add(backoff),
 				}).Error
@@ -170,7 +170,7 @@ func (r *Relay) processBatch(ctx context.Context) error {
 			}
 
 			now := time.Now().UTC()
-			if err := tx.Model(&outboxRow{}).Where("id = ?", ev.ID).Update("published_at", &now).Error; err != nil {
+			if err := tx.Model(&Entity{}).Where("id = ?", ev.ID).Update("published_at", &now).Error; err != nil {
 				return err
 			}
 			r.log.Debug("published outbox event to kafka",
