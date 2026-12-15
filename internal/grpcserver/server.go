@@ -10,6 +10,7 @@ import (
 	"github.com/ndhaka007/payments/internal/auth"
 	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/idempotency"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 )
@@ -23,14 +24,18 @@ func New(
 	healthCore *health.Core,
 	jwtMgr *auth.JWTManager,
 	requireAuth bool,
+	rdb *redis.Client,
+	rateLimitPerMin int,
 	idemStore idempotency.Store,
 	idemTTL time.Duration,
 ) *grpc.Server {
 	srv := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(
 			RecoveryInterceptor(),
+			TraceInterceptor(),
 			LoggingInterceptor(),
 			JWTAuthInterceptor(jwtMgr, requireAuth),
+			RateLimitInterceptor(rdb, rateLimitPerMin),
 			IdempotencyInterceptor(idemStore, idemTTL),
 		),
 	)

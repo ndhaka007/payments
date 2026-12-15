@@ -104,17 +104,18 @@ func main() {
 		txMgr,
 	)
 
+	quoteCore := quote.NewCore(quote.NewRepo(db), quote.StaticRateProvider{}, 60*time.Second, 50)
+
 	paymentCore := payment.NewCore(
 		payments.NewCore(payments.NewRepo(db)),
 		legs.NewCore(legs.NewRepo(db)),
 		history.NewRepo(db),
+		quoteCore,
 		ledgerCore,
 		rail.NewSmartRouter(registry),
 		outbox.NewGormWriter(db),
 		txMgr,
 	)
-
-	quoteCore := quote.NewCore(quote.NewRepo(db), quote.StaticRateProvider{}, 60*time.Second, 50)
 
 	idemStore := idempotency.NewHybridStore(db, rdb)
 	jwtMgr := auth.NewJWTManager(cfg.Auth.JWTIssuer, cfg.Auth.JWTSecret, time.Duration(cfg.Auth.JWTTTLMinutes)*time.Minute)
@@ -129,13 +130,15 @@ func main() {
 		healthCore,
 		jwtMgr,
 		cfg.Auth.RequireAuth,
+		rdb,
+		cfg.RateLimit.RequestsPerMinute,
 		idemStore,
 		cfg.IdempotencyTTL(),
 	)
 
 	httpMux := http.NewServeMux()
 	health.NewServer(healthCore).RegisterRoutes(httpMux)
-	webhook.NewHandler(webhook.NewRepo(db), registry, paymentCore).RegisterRoutes(httpMux)
+	webhook.NewHandler(webhook.NewRepo(db), registry, paymentCore, cfg.Auth.WebhookSecret).RegisterRoutes(httpMux)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.HTTPAddr,

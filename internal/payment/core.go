@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/ndhaka007/payments/internal/health"
@@ -14,6 +15,7 @@ import (
 	"github.com/ndhaka007/payments/internal/payment/history"
 	"github.com/ndhaka007/payments/internal/payment/legs"
 	"github.com/ndhaka007/payments/internal/payment/payments"
+	"github.com/ndhaka007/payments/internal/quote"
 	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/id"
@@ -33,6 +35,7 @@ type Details struct {
 //   - payments.Core      (owns `payments` table + FSM)
 //   - legs.Core          (owns `payment_legs` table)
 //   - history.Repository (owns `payment_status_history` table)
+//   - quote.Core         (owns `quotes` table — TTL-locked FX & fee consumption)
 //   - ledger.Core        (owns double-entry `accounts`, `journal_entries`, `postings`)
 //   - outbox.Writer      (owns `outbox_events` -> Kafka)
 //
@@ -41,6 +44,7 @@ type Core struct {
 	payments *payments.Core
 	legs     *legs.Core
 	history  history.Repository
+	quotes   *quote.Core
 	ledger   *ledger.Core
 	router   *rail.SmartRouter
 	outbox   outbox.Writer
@@ -52,6 +56,7 @@ func NewCore(
 	payCore *payments.Core,
 	legCore *legs.Core,
 	histRepo history.Repository,
+	quoteCore *quote.Core,
 	ledgerCore *ledger.Core,
 	router *rail.SmartRouter,
 	outboxWriter outbox.Writer,
@@ -61,6 +66,7 @@ func NewCore(
 		payments: payCore,
 		legs:     legCore,
 		history:  histRepo,
+		quotes:   quoteCore,
 		ledger:   ledgerCore,
 		router:   router,
 		outbox:   outboxWriter,
@@ -89,6 +95,25 @@ func (c *Core) Execute(ctx context.Context, in payments.CreateInput) (Details, e
 		if err != nil {
 			return Details{}, err
 		}
+	}
+
+	// If a QuoteID is supplied, validate & lock its authoritative DestAmount + FeeAmount.
+	var feeAmt *big.Int
+	var consumedQuote *quote.Entity
+	if in.QuoteID != nil && *in.QuoteID != "" && c.quotes != nil {
+		q, err := c.quotes.Get(ctx, *in.QuoteID)
+		if err != nil {
+			return Details{}, err
+		}
+		if q.SourceAsset != in.SourceAsset || q.SourceAmount.Cmp(srcAmt.Value) != 0 {
+			return Details{}, fmt.Errorf("payment: source amount/asset does not match locked quote %s", q.ID)
+		}
+		destAsset = q.DestAsset
+		destAmt = money.Amount{Value: new(big.Int).Set(q.DestAmount.Int), Asset: q.DestAsset}
+		if q.FeeAmount.Int != nil && q.FeeAmount.Sign() > 0 {
+			feeAmt = new(big.Int).Set(q.FeeAmount.Int)
+		}
+		consumedQuote = &q
 	}
 
 	// 1. Ask Smart Router for ranked healthy candidate rails BEFORE locking funds.
@@ -135,6 +160,13 @@ func (c *Core) Execute(ctx context.Context, in payments.CreateInput) (Details, e
 	}
 
 	err = c.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		// Atomically consume locked FX quote so it cannot be expired or replayed.
+		if consumedQuote != nil {
+			if _, err := c.quotes.Consume(txCtx, consumedQuote.ID); err != nil {
+				return err
+			}
+		}
+
 		if err := c.payments.Create(txCtx, p); err != nil {
 			return err
 		}
@@ -251,7 +283,7 @@ func (c *Core) Execute(ctx context.Context, in payments.CreateInput) (Details, e
 		}
 
 		c.router.RecordOutcome(ctx, railID, true, latency)
-		if err := c.settle(ctx, &p, leg, res, pendingAcc.ID); err != nil {
+		if err := c.settle(ctx, &p, leg, res, pendingAcc.ID, feeAmt); err != nil {
 			return Details{}, err
 		}
 		return c.Get(ctx, p.ID)
@@ -267,10 +299,15 @@ func (c *Core) Execute(ctx context.Context, in payments.CreateInput) (Details, e
 	return c.Get(ctx, p.ID)
 }
 
-func (c *Core) settle(ctx context.Context, p *payments.Entity, leg legs.Entity, res rail.SubmissionResult, pendingAccID string) error {
+func (c *Core) settle(ctx context.Context, p *payments.Entity, leg legs.Entity, res rail.SubmissionResult, pendingAccID string, feeAmt *big.Int) error {
+	// Hot-account striping: distribute lock contention across N settlement shards.
+	railSettlementCode := account.StripedCode(
+		fmt.Sprintf("rail:%s:settlement:%s", leg.RailID, p.DestAsset),
+		p.ID, account.DefaultSystemShards,
+	)
 	railSettlementAcc, err := c.ledger.Accounts.GetOrCreateSystem(ctx, account.CreateInput{
 		TenantID:       p.TenantID,
-		Code:           fmt.Sprintf("rail:%s:settlement:%s", leg.RailID, p.DestAsset),
+		Code:           railSettlementCode,
 		AssetCode:      p.DestAsset,
 		AccountType:    account.TypeAsset,
 		AllowOverdraft: true,
@@ -279,22 +316,42 @@ func (c *Core) settle(ctx context.Context, p *payments.Entity, leg legs.Entity, 
 		return err
 	}
 
+	// Net source amount after optional platform FX/tx fee (booked to striped fees:revenue account).
+	netSource := new(big.Int).Set(p.SourceAmount.Int)
+	var feePosting *posting.Request
+	if feeAmt != nil && feeAmt.Sign() > 0 && feeAmt.Cmp(netSource) < 0 {
+		feeCode := account.StripedCode(fmt.Sprintf("fees:revenue:%s", p.SourceAsset), p.ID, account.DefaultSystemShards)
+		feeAcc, err := c.ledger.Accounts.GetOrCreateSystem(ctx, account.CreateInput{
+			TenantID: p.TenantID, Code: feeCode, AssetCode: p.SourceAsset, AccountType: account.TypeRevenue, AllowOverdraft: true,
+		})
+		if err != nil {
+			return err
+		}
+		netSource.Sub(netSource, feeAmt)
+		feePosting = &posting.Request{
+			AccountID: feeAcc.ID, AssetCode: p.SourceAsset, Direction: account.DirectionCredit, Amount: feeAmt,
+		}
+	}
+
 	var lines []posting.Request
 	if p.SourceAsset == p.DestAsset {
 		lines = []posting.Request{
 			{AccountID: pendingAccID, AssetCode: p.SourceAsset, Direction: account.DirectionDebit, Amount: p.SourceAmount.Int},
-			{AccountID: railSettlementAcc.ID, AssetCode: p.DestAsset, Direction: account.DirectionCredit, Amount: p.DestAmount.Int},
+			{AccountID: railSettlementAcc.ID, AssetCode: p.DestAsset, Direction: account.DirectionCredit, Amount: netSource},
+		}
+		if feePosting != nil {
+			lines = append(lines, *feePosting)
 		}
 	} else {
 		treasurySrc, err := c.ledger.Accounts.GetOrCreateSystem(ctx, account.CreateInput{
-			TenantID: p.TenantID, Code: fmt.Sprintf("treasury:fx_pool:%s", p.SourceAsset),
+			TenantID: p.TenantID, Code: account.StripedCode(fmt.Sprintf("treasury:fx_pool:%s", p.SourceAsset), p.ID, account.DefaultSystemShards),
 			AssetCode: p.SourceAsset, AccountType: account.TypeAsset, AllowOverdraft: true,
 		})
 		if err != nil {
 			return err
 		}
 		treasuryDst, err := c.ledger.Accounts.GetOrCreateSystem(ctx, account.CreateInput{
-			TenantID: p.TenantID, Code: fmt.Sprintf("treasury:fx_pool:%s", p.DestAsset),
+			TenantID: p.TenantID, Code: account.StripedCode(fmt.Sprintf("treasury:fx_pool:%s", p.DestAsset), p.ID, account.DefaultSystemShards),
 			AssetCode: p.DestAsset, AccountType: account.TypeAsset, AllowOverdraft: true,
 		})
 		if err != nil {
@@ -302,9 +359,12 @@ func (c *Core) settle(ctx context.Context, p *payments.Entity, leg legs.Entity, 
 		}
 		lines = []posting.Request{
 			{AccountID: pendingAccID, AssetCode: p.SourceAsset, Direction: account.DirectionDebit, Amount: p.SourceAmount.Int},
-			{AccountID: treasurySrc.ID, AssetCode: p.SourceAsset, Direction: account.DirectionCredit, Amount: p.SourceAmount.Int},
+			{AccountID: treasurySrc.ID, AssetCode: p.SourceAsset, Direction: account.DirectionCredit, Amount: netSource},
 			{AccountID: treasuryDst.ID, AssetCode: p.DestAsset, Direction: account.DirectionDebit, Amount: p.DestAmount.Int},
 			{AccountID: railSettlementAcc.ID, AssetCode: p.DestAsset, Direction: account.DirectionCredit, Amount: p.DestAmount.Int},
+		}
+		if feePosting != nil {
+			lines = append(lines, *feePosting)
 		}
 	}
 
@@ -475,7 +535,7 @@ func (c *Core) HandleRailEvent(ctx context.Context, ev rail.Event) error {
 	case "SETTLED":
 		c.log.Info("async rail settlement event received",
 			zap.String("payment_id", p.ID), zap.String("rail_id", ev.RailID), zap.String("tx_id", ev.RailTxID))
-		return c.settle(ctx, &p, leg, rail.SubmissionResult{RailTxID: ev.RailTxID, Status: "SETTLED"}, pendingAcc.ID)
+		return c.settle(ctx, &p, leg, rail.SubmissionResult{RailTxID: ev.RailTxID, Status: "SETTLED"}, pendingAcc.ID, nil)
 
 	case "FAILED", "NOT_FOUND":
 		c.log.Warn("async rail failure event received; compensating",

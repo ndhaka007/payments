@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/ndhaka007/payments/internal/health"
 	"github.com/ndhaka007/payments/internal/idempotency"
 	"github.com/ndhaka007/payments/pkg/logger"
+	"github.com/ndhaka007/payments/pkg/trace"
+	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,6 +26,55 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
+
+// TraceInterceptor extracts `x-trace-id` from incoming gRPC metadata (or generates one),
+// propagates it in context (for Zap + Outbox -> Kafka), and echoes it in response headers.
+func TraceInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		var tid string
+		if vals := md.Get(trace.HeaderKey); len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+			tid = strings.TrimSpace(vals[0])
+		} else {
+			tid = trace.New()
+		}
+		_ = grpc.SetHeader(ctx, metadata.Pairs(trace.HeaderKey, tid))
+		return handler(trace.WithID(ctx, tid), req)
+	}
+}
+
+// RateLimitInterceptor enforces a per-tenant Redis fixed-window request limit (requestsPerMinute).
+// Degrades gracefully if Redis is nil or temporarily unreachable.
+func RateLimitInterceptor(rdb *redis.Client, requestsPerMinute int) grpc.UnaryServerInterceptor {
+	log := logger.Default().With(zap.String("component", "grpc_ratelimit"))
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if rdb == nil || requestsPerMinute <= 0 || strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(ctx, req)
+		}
+
+		tenantID := auth.TenantIDFromContext(ctx)
+		window := time.Now().UTC().Unix() / 60
+		key := fmt.Sprintf("rl:%s:%d", tenantID, window)
+
+		count, err := rdb.Incr(ctx, key).Result()
+		if err != nil {
+			log.Warn("redis rate limit check failed; allowing request", zap.Error(err))
+			return handler(ctx, req)
+		}
+		if count == 1 {
+			_ = rdb.Expire(ctx, key, 65*time.Second).Err()
+		}
+		if int(count) > requestsPerMinute {
+			log.Warn("tenant rate limit exceeded",
+				zap.String("tenant_id", tenantID),
+				zap.String("trace_id", trace.FromContext(ctx)),
+				zap.Int64("count", count),
+			)
+			return nil, status.Errorf(codes.ResourceExhausted, "rate limit exceeded (%d req/min)", requestsPerMinute)
+		}
+		return handler(ctx, req)
+	}
+}
 
 // RecoveryInterceptor catches panics in RPC handlers so a single request never crashes the server.
 func RecoveryInterceptor() grpc.UnaryServerInterceptor {
@@ -56,6 +108,7 @@ func LoggingInterceptor() grpc.UnaryServerInterceptor {
 		metrics.GRPCRequestDuration.WithLabelValues(info.FullMethod).Observe(elapsed.Seconds())
 
 		log.Info("grpc request",
+			zap.String("trace_id", trace.FromContext(ctx)),
 			zap.String("method", info.FullMethod),
 			zap.String("code", st.Code().String()),
 			zap.Int64("latency_ms", elapsed.Milliseconds()),

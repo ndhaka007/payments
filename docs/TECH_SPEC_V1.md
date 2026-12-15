@@ -281,12 +281,27 @@ CREATE TABLE inbox_events (
 );
 ```
 
-### 3.5 Invariants, Immutability & Concurrency
-1. **Zero-Sum Enforcement:** Every `journal_entry` MUST satisfy $\sum \text{DEBIT} = \sum \text{CREDIT}$ per `asset_code`. Enforced both in application logic and via a `DEFERRABLE INITIALLY DEFERRED` PostgreSQL constraint trigger on `journal_entries`/`postings` at `COMMIT` time.
+### 3.5 Invariants, Immutability, Hot-Account Striping & Database Scaling
+1. **Zero-Sum Enforcement:** Every `journal_entry` MUST satisfy $\sum \text{DEBIT} = \sum \text{CREDIT}$ per `asset_code`. Enforced both in application logic and via a `DEFERRABLE INITIALLY DEFERRED` PostgreSQL constraint trigger on `journal_entries`/`postings` at `COMMIT` time, and verified continuously by `internal/reconciler` (`payments_ledger_invariant_violations` Prometheus gauge).
 2. **Append-Only Immutability:** Database permissions revoke `UPDATE` and `DELETE` on `journal_entries` and `postings`. Refunds, chargebacks, and error corrections are recorded as **new reversing journal entries** pointing to `reverses_entry_id`.
 3. **Deadlock-Free Locking:** Before mutating `account_balances`, the ledger service sorts all involved `account_id`s in ascending lexicographical order and locks them via `SELECT ... FROM account_balances WHERE account_id = ANY($1) ORDER BY account_id ASC FOR UPDATE`.
-4. **Hot-Account Contention Mitigation:** System accounts that touch every transaction (e.g., `fees:revenue:USD`, `rail:ach:clearing:USD`) can become lock bottlenecks. Mitigate by **sub-account striping** (e.g., `fees:revenue:USD:shard_00..15`, selected via `hash(journal_entry_id) % N`) and rolling up balances asynchronously for reporting.
-5. **Two-Phase Holds (Pending → Settled):** Outbound payments first move funds from `user:available` to `user:pending` (Step 1: Reserve). Only upon rail finality does a second entry move `user:pending` → `rail:settlement` (Step 2: Capture). On failure, a compensating entry moves `user:pending` → `user:available` (Release).
+4. **Hot-Account Striping (Solving High-TPS Contention):**
+   - Only hot system/omnibus/mega-merchant accounts are striped (`fees:revenue:{asset}:shard_00..N`, `rail:{id}:settlement:{asset}:shard_00..N`, `treasury:fx_pool:{asset}:shard_00..N`), hashed deterministically by `payment_id` (`account.StripedCode`). Normal user accounts stay single-row.
+   - **Reading total balance:** Rolled up via `SUM(posted_balance) WHERE code LIKE '<prefix>%'` (`account.Repo.GetTotalBalanceByPrefix`, < 0.2ms for 32 shards) or cached in Redis.
+   - **Spending combined balance across shards:**
+     - *Pattern A (Sweep to Master — best for mega-merchants):* High-TPS pay-ins credit `incoming:shard_00..31`; a periodic/on-demand sweeper consolidates shards into a single `master` account, which low-frequency payouts debit.
+     - *Pattern B (Multi-Shard Gather Debit):* Lock shards in ascending `account_id` order and greedily debit across shards in one atomic balanced journal entry.
+     - *Pattern C (Overdraft-Allowed Shards + Netting — best for internal rail omnibus accounts):* Shards allow temporary negative balances; only the cross-shard sum represents the bank omnibus balance.
+5. **Database Scaling & Cold Storage Archiving (Hot → Cold S3 Pipeline):**
+   - **Read Replicas & PgBouncer:** Route `GetBalance`, `GetPayment`, `ListRails`, and `reconciler` queries to read replicas; run PgBouncer (transaction pooling) in front of PostgreSQL as `server`/`worker` pods scale horizontally.
+   - **Time-Range Partitioning:** Monthly `RANGE (created_at)` partitions for `postings` / `journal_entries`; daily partitions for operational tables (`outbox_events`, `idempotency_keys`, safe to drop after 7–30 days).
+   - **Zero-Downtime S3 Archiving (Never Lose Financial Data):**
+     1. Checkpoint monthly closing balances in `account_balance_snapshots`.
+     2. `ALTER TABLE postings DETACH PARTITION postings_YYYY_MM CONCURRENTLY;` (zero table lock).
+     3. Export detached partition to compressed **Apache Parquet** + SHA-256 manifest → upload to **S3** with **S3 Object Lock (WORM / Compliance Mode)** and lifecycle transition to **Glacier Instant Retrieval / Deep Archive**.
+     4. Verify `row_count`, `SUM(DEBIT) == SUM(CREDIT)`, and checksum on S3 before running `DROP TABLE postings_YYYY_MM;` locally. Auditors query S3 Parquet directly via **AWS Athena / DuckDB / Trino**.
+   - **Extreme Write Scale (>50k TPS):** Horizontal tenant sharding by `tenant_id` (Citus or application-level shard routing).
+6. **Two-Phase Holds (Pending → Settled):** Outbound payments first move funds from `user:available` to `user:pending` (Step 1: Reserve). Only upon rail finality does a second entry move `user:pending` → `rail:settlement` (Step 2: Capture). On failure, a compensating entry moves `user:pending` → `user:available` (Release).
 
 ---
 

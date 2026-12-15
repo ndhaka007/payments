@@ -21,6 +21,7 @@ type Repository interface {
 	GetByID(ctx context.Context, accountID string) (Entity, error)
 	GetByCode(ctx context.Context, tenantID, code string) (Entity, error)
 	GetBalance(ctx context.Context, accountID string) (Balance, error)
+	GetTotalBalanceByPrefix(ctx context.Context, tenantID, codePrefix string) (*big.Int, error)
 	LockForUpdate(ctx context.Context, sortedAccountIDs []string) (map[string]Entity, map[string]Balance, error)
 	UpdateBalance(ctx context.Context, accountID string, newPosted *big.Int) error
 }
@@ -86,6 +87,26 @@ func (r *Repo) GetBalance(ctx context.Context, accountID string) (Balance, error
 	}
 	bal.AssetCode = acc.AssetCode
 	return bal, nil
+}
+
+// GetTotalBalanceByPrefix sums posted_balance across all striped shards matching codePrefix
+// (e.g. "fees:revenue:USD:shard_") for reporting & reconciliation rollups.
+func (r *Repo) GetTotalBalanceByPrefix(ctx context.Context, tenantID, codePrefix string) (*big.Int, error) {
+	var totalStr string
+	err := store.DB(ctx, r.db).Raw(`
+		SELECT COALESCE(SUM(b.posted_balance), 0)::text
+		FROM account_balances b
+		JOIN accounts a ON a.id = b.account_id
+		WHERE a.tenant_id = ? AND a.code LIKE ?
+	`, tenantID, codePrefix+"%").Scan(&totalStr).Error
+	if err != nil {
+		return nil, err
+	}
+	v, ok := new(big.Int).SetString(totalStr, 10)
+	if !ok {
+		return big.NewInt(0), nil
+	}
+	return v, nil
 }
 
 func (r *Repo) LockForUpdate(ctx context.Context, sortedAccountIDs []string) (map[string]Entity, map[string]Balance, error) {

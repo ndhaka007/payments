@@ -29,7 +29,8 @@ payments/
 │   ├── 00001_create_ledger_tables.go
 │   ├── 00002_create_payment_tables.go
 │   ├── 00003_create_journal_and_postings.go
-│   └── 00004_create_reliability_tables.go
+│   ├── 00004_create_reliability_tables.go
+│   └── 00005_scaling_indexes_and_snapshots.go
 ├── pkg/
 │   ├── id/                           # 14-char base62 ID generator (VARCHAR(14))
 │   ├── logger/                       # Process-wide Zap logger (Singleton)
@@ -109,3 +110,12 @@ payments/
 | **Circuit Breaker** | `rail.CircuitBreaker` | Automatically shifts traffic away from failing banks/chains (`CLOSED -> OPEN -> HALF_OPEN`). |
 | **Interceptor Chain** | `grpcserver` (`Recovery -> Zap/Prometheus -> JWT -> Idempotency`) | Clean cross-cutting concerns across all gRPC services. |
 | **Transactional Outbox** | `outbox.Relay` (`cmd/worker` → Kafka) | Guarantees at-least-once event delivery with zero dual-write risk and independent worker scaling. |
+| **Hot-Account Striping** | `account.StripedCode` + `GetTotalBalanceByPrefix` | Splits high-TPS system/omnibus accounts across `N` shards to avoid PostgreSQL `FOR UPDATE` row lock contention; supports Sweep-to-Master, Multi-Shard Gather Debit, and Omnibus Netting. |
+
+---
+
+## 4. Database Scaling & S3 Cold Archiving Strategy
+
+- **Hot-Account Striping:** High-contention system accounts (`fees:revenue`, `rail:*:settlement`, `treasury:fx_pool`) are hashed across `N` shards by `payment_id`. Consolidated balance is read via `GetTotalBalanceByPrefix` (or Redis cache); payouts from striped merchant accounts use periodic **Sweep-to-Master** or atomic **Multi-Shard Gather Debit**.
+- **Read Replicas & PgBouncer:** Route `GetBalance`, `GetPayment`, `ListRails`, and `internal/reconciler` reads to PostgreSQL read replicas; use PgBouncer in transaction pooling mode.
+- **Partitioning + S3 Parquet WORM Archive:** Partition `postings` & `journal_entries` monthly by `created_at`. Archive old partitions with zero downtime via `DETACH PARTITION ... CONCURRENTLY` → export to **S3 Parquet** with **Object Lock (WORM)** + SHA-256 verification → `DROP TABLE` locally (queryable anytime via **AWS Athena / DuckDB**). Operational tables (`outbox_events`, `idempotency_keys`) use daily partitions dropped after 7–30 days.

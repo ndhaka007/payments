@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/ndhaka007/payments/internal/rail"
 	"github.com/ndhaka007/payments/pkg/logger"
@@ -16,24 +17,25 @@ type EventDispatcher interface {
 	HandleRailEvent(ctx context.Context, ev rail.Event) error
 }
 
-// Handler exposes external bank/chain HTTP webhook ingress with inbox deduplication.
+// Handler exposes external bank/chain HTTP webhook ingress with HMAC verification + inbox deduplication.
 type Handler struct {
 	repo       Repository
 	registry   *rail.Registry
 	dispatcher EventDispatcher
+	secret     string
 	log        *zap.Logger
 }
 
-func NewHandler(repo Repository, registry *rail.Registry, dispatcher EventDispatcher) *Handler {
+func NewHandler(repo Repository, registry *rail.Registry, dispatcher EventDispatcher, hmacSecret string) *Handler {
 	return &Handler{
 		repo:       repo,
 		registry:   registry,
 		dispatcher: dispatcher,
+		secret:     hmacSecret,
 		log:        logger.Default().With(zap.String("component", "webhook")),
 	}
 }
 
-// RegisterRoutes mounts strictly the external bank/chain webhook ingress route.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/webhooks/rails/{rail_id}", h.HandleRailWebhook)
 }
@@ -49,6 +51,13 @@ func (h *Handler) HandleRailWebhook(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read body"})
+		return
+	}
+
+	// Verify HMAC-SHA256 signature + 5-minute replay window before parsing payload.
+	if err := VerifySignature(h.secret, r.Header.Get("X-Signature"), raw, time.Now().UTC(), DefaultReplayWindow); err != nil {
+		h.log.Warn("webhook signature verification failed", zap.String("rail_id", railID), zap.Error(err))
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -68,7 +77,7 @@ func (h *Handler) HandleRailWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !inserted {
-			continue // Duplicate provider webhook ignored
+			continue
 		}
 		if h.dispatcher != nil {
 			if err := h.dispatcher.HandleRailEvent(r.Context(), ev); err != nil {

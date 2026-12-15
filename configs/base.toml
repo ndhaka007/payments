@@ -38,3 +38,7 @@ jwt_issuer = "payments-platform"
 jwt_secret = "dev-only-change-me-in-prod"
 jwt_ttl_minutes = 60
 require_auth = true
+webhook_secret = "dev-webhook-hmac-secret"
+
+[rate_limit]
+requests_per_minute = 120

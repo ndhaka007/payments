@@ -18,7 +18,9 @@ import (
 	"github.com/ndhaka007/payments/internal/payment/history"
 	"github.com/ndhaka007/payments/internal/payment/legs"
 	"github.com/ndhaka007/payments/internal/payment/payments"
+	"github.com/ndhaka007/payments/internal/quote"
 	"github.com/ndhaka007/payments/internal/rail"
+	"github.com/ndhaka007/payments/internal/reconciler"
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/logger"
 	"go.uber.org/zap"
@@ -70,10 +72,12 @@ func main() {
 
 	txMgr := store.NewGormTxManager(db)
 	ledgerCore := ledger.NewCore(account.NewRepo(db), journal.NewRepo(db), posting.NewRepo(db), txMgr)
+	quoteCore := quote.NewCore(quote.NewRepo(db), quote.StaticRateProvider{}, 60*time.Second, 50)
 	paymentCore := payment.NewCore(
 		payments.NewCore(payments.NewRepo(db)),
 		legs.NewCore(legs.NewRepo(db)),
 		history.NewRepo(db),
+		quoteCore,
 		ledgerCore,
 		rail.NewSmartRouter(registry),
 		outbox.NewGormWriter(db),
@@ -83,12 +87,18 @@ func main() {
 	kafkaPub := outbox.NewKafkaPublisher(cfg.Kafka.Brokers, cfg.Kafka.Topic)
 	defer func() { _ = kafkaPub.Close() }()
 	relay := outbox.NewRelay(db, kafkaPub, cfg.OutboxPollInterval(), cfg.Outbox.BatchSize)
+	recon := reconciler.NewCore(db, 30*time.Second)
 
 	g, gCtx := errgroup.WithContext(ctx)
 
 	// Worker 1: Transactional Outbox -> Kafka Relay
 	g.Go(func() error {
 		return relay.Run(gCtx)
+	})
+
+	// Worker 2: Continuous Ledger Zero-Sum & Balance-Drift Reconciler
+	g.Go(func() error {
+		return recon.Run(gCtx)
 	})
 
 	// Worker 2: Ambiguous STATUS_UNKNOWN Leg Poller

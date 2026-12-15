@@ -1,0 +1,54 @@
+{
+  "uid": "payments-overview",
+  "title": "Payments & Double-Entry Ledger Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "gRPC Requests / sec by Method & Status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "sum by (method, code) (rate(payments_grpc_requests_total[1m]))", "legendFormat": "{{method}} ({{code}})" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "gRPC Latency p95 (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, method) (rate(payments_grpc_request_duration_seconds_bucket[5m])))", "legendFormat": "p95 {{method}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Payments by Status & Corridor",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "sum by (status, source_asset, dest_asset) (rate(payments_transactions_total[5m]))", "legendFormat": "{{source_asset}}->{{dest_asset}} ({{status}})" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Rail Outcomes (Success vs Failure)",
+      "gridPos": { "h": 8, "w": 8, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "sum by (rail_id, outcome) (rate(payments_rail_requests_total[5m]))", "legendFormat": "{{rail_id}} ({{outcome}})" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Ledger Invariant Violations (MUST BE 0)",
+      "gridPos": { "h": 8, "w": 4, "x": 20, "y": 8 },
+      "targets": [
+        { "expr": "sum(payments_ledger_invariant_violations)", "legendFormat": "Violations" }
+      ]
+    }
+  ]
+}

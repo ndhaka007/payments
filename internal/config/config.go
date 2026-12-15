@@ -30,6 +30,7 @@ type Config struct {
 	Outbox      OutboxConfig      `koanf:"outbox"`
 	Idempotency IdempotencyConfig `koanf:"idempotency"`
 	Auth        AuthConfig        `koanf:"auth"`
+	RateLimit   RateLimitConfig   `koanf:"rate_limit"`
 }
 
 type AppConfig struct {
@@ -81,6 +82,11 @@ type AuthConfig struct {
 	JWTSecret     string `koanf:"jwt_secret"`
 	JWTTTLMinutes int    `koanf:"jwt_ttl_minutes"`
 	RequireAuth   bool   `koanf:"require_auth"`
+	WebhookSecret string `koanf:"webhook_secret"`
+}
+
+type RateLimitConfig struct {
+	RequestsPerMinute int `koanf:"requests_per_minute"`
 }
 
 func (c Config) OutboxPollInterval() time.Duration {

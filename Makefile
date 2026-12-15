@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate-up migrate-down migrate-status proto mocks lint test build tidy
+.PHONY: up down logs migrate-up migrate-down migrate-status proto mocks lint test build token tidy
 
 up:
 	docker compose up -d --build
@@ -34,6 +34,9 @@ build:
 	go build -o bin/payments-server  ./cmd/server
 	go build -o bin/payments-worker  ./cmd/worker
 	go build -o bin/payments-migrate ./cmd/migrate
+
+token:
+	go run ./cmd/tokengen
 
 tidy:
 	go mod tidy

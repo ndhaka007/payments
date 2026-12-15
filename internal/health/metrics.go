@@ -9,10 +9,11 @@ import (
 
 // Metrics holds Prometheus collectors scraped by Prometheus / visualized in Grafana.
 type Metrics struct {
-	GRPCRequestsTotal   *prometheus.CounterVec
-	GRPCRequestDuration *prometheus.HistogramVec
-	PaymentsTotal       *prometheus.CounterVec
-	RailRequestsTotal   *prometheus.CounterVec
+	GRPCRequestsTotal         *prometheus.CounterVec
+	GRPCRequestDuration       *prometheus.HistogramVec
+	PaymentsTotal             *prometheus.CounterVec
+	RailRequestsTotal         *prometheus.CounterVec
+	LedgerInvariantViolations *prometheus.GaugeVec
 }
 
 var (
@@ -48,6 +49,12 @@ func DefaultMetrics() *Metrics {
 				Name:      "rail_requests_total",
 				Help:      "Total outbound rail calls by rail_id and outcome.",
 			}, []string{"rail_id", "outcome"}),
+
+			LedgerInvariantViolations: promauto.NewGaugeVec(prometheus.GaugeOpts{
+				Namespace: "payments",
+				Name:      "ledger_invariant_violations",
+				Help:      "Current count of detected double-entry zero-sum or balance-drift violations (MUST be 0).",
+			}, []string{"check"}),
 		}
 	})
 	return defaultMetrics

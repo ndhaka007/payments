@@ -185,6 +185,17 @@ func (m *memAccRepo) GetBalance(_ context.Context, id string) (account.Balance, 
 	defer m.mu.Unlock()
 	return m.bals[id], nil
 }
+func (m *memAccRepo) GetTotalBalanceByPrefix(_ context.Context, tenantID, prefix string) (*big.Int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sum := big.NewInt(0)
+	for _, a := range m.accs {
+		if a.TenantID == tenantID && len(a.Code) >= len(prefix) && a.Code[:len(prefix)] == prefix {
+			sum.Add(sum, m.bals[a.ID].PostedBalance.Int)
+		}
+	}
+	return sum, nil
+}
 func (m *memAccRepo) LockForUpdate(_ context.Context, ids []string) (map[string]account.Entity, map[string]account.Balance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -281,6 +292,7 @@ func TestPaymentFailoverCompensationAndCrossBorder(t *testing.T) {
 		payments.NewCore(newMemPaymentsRepo()),
 		legs.NewCore(newMemLegsRepo()),
 		&memHistoryRepo{},
+		nil,
 		lCore,
 		rail.NewSmartRouter(reg),
 		&memOutbox{},

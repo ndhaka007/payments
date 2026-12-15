@@ -9,6 +9,7 @@ import (
 	"github.com/ndhaka007/payments/internal/store"
 	"github.com/ndhaka007/payments/pkg/id"
 	"github.com/ndhaka007/payments/pkg/logger"
+	"github.com/ndhaka007/payments/pkg/trace"
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -47,6 +48,12 @@ func NewGormWriter(db *gorm.DB) *GormWriter {
 }
 
 func (w *GormWriter) Enqueue(ctx context.Context, aggregateType, aggregateID, eventType string, payload any) error {
+	// Attach correlation trace_id into the outbox envelope if present in context.
+	if tid := trace.FromContext(ctx); tid != "" {
+		if m, ok := payload.(map[string]any); ok {
+			m["trace_id"] = tid
+		}
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("outbox.Enqueue marshal: %w", err)
@@ -63,7 +70,7 @@ func (w *GormWriter) Enqueue(ctx context.Context, aggregateType, aggregateID, ev
 
 // Publisher abstracts the message broker (Kafka in production, mock in unit tests).
 type Publisher interface {
-	Publish(ctx context.Context, key string, eventType string, payload []byte) error
+	Publish(ctx context.Context, key, eventType, traceID string, payload []byte) error
 	Close() error
 }
 
@@ -84,13 +91,17 @@ func NewKafkaPublisher(brokers []string, topic string) *KafkaPublisher {
 	}
 }
 
-func (p *KafkaPublisher) Publish(ctx context.Context, key string, eventType string, payload []byte) error {
+func (p *KafkaPublisher) Publish(ctx context.Context, key, eventType, traceID string, payload []byte) error {
+	headers := []kafka.Header{
+		{Key: "event_type", Value: []byte(eventType)},
+	}
+	if traceID != "" {
+		headers = append(headers, kafka.Header{Key: trace.HeaderKey, Value: []byte(traceID)})
+	}
 	return p.writer.WriteMessages(ctx, kafka.Message{
-		Key:   []byte(key),
-		Value: payload,
-		Headers: []kafka.Header{
-			{Key: "event_type", Value: []byte(eventType)},
-		},
+		Key:     []byte(key),
+		Value:   payload,
+		Headers: headers,
 	})
 }
 
@@ -154,7 +165,12 @@ func (r *Relay) processBatch(ctx context.Context) error {
 		}
 
 		for _, ev := range rows {
-			if pubErr := r.publisher.Publish(ctx, ev.AggregateID, ev.EventType, ev.Payload); pubErr != nil {
+			var envelope struct {
+				TraceID string `json:"trace_id"`
+			}
+			_ = json.Unmarshal(ev.Payload, &envelope)
+
+			if pubErr := r.publisher.Publish(ctx, ev.AggregateID, ev.EventType, envelope.TraceID, ev.Payload); pubErr != nil {
 				backoff := time.Duration((1<<min(ev.Attempts, 6))*2) * time.Second
 				r.log.Warn("failed to publish outbox event; scheduling retry",
 					zap.String("event_id", ev.ID),
