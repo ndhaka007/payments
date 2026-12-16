@@ -1,0 +1,147 @@
+{
+  "info": {
+    "_postman_id": "91211a44-f86a-48ea-8c12-e0782850ce49",
+    "name": "Payments & Double-Entry Ledger (Ops & Signed Webhooks)",
+    "description": "HTTP Ops (/healthz, /readyz, /metrics) and HMAC-SHA256 signed inbound rail webhooks for the Payments & Double-Entry Ledger Engine.\n\nFor gRPC APIs (LedgerService, PaymentService, QuoteService, RailService on localhost:9090), use Postman's native gRPC tab with Server Reflection enabled (see postman/README.md).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Health & Observability",
+      "item": [
+        {
+          "name": "Liveness Probe (/healthz)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{http_base_url}}/healthz",
+              "host": ["{{http_base_url}}"],
+              "path": ["healthz"]
+            }
+          }
+        },
+        {
+          "name": "Readiness Probe (/readyz)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{http_base_url}}/readyz",
+              "host": ["{{http_base_url}}"],
+              "path": ["readyz"]
+            },
+            "description": "Verifies live PostgreSQL and Redis connectivity."
+          }
+        },
+        {
+          "name": "Prometheus Metrics (/metrics)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{http_base_url}}/metrics",
+              "host": ["{{http_base_url}}"],
+              "path": ["metrics"]
+            },
+            "description": "Scraped by Prometheus & visualized in Grafana (http://localhost:3000)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Rail Webhooks (Auto HMAC-SHA256 Signed)",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "// Automatically computes X-Signature: t=<unix_ts>,v1=<hex_hmac_sha256> matching internal/webhook/signature.go",
+              "const secret = pm.environment.get('webhook_secret') || 'dev-webhook-hmac-secret';",
+              "const ts = Math.floor(Date.now() / 1000).toString();",
+              "const rawBody = pm.request.body ? pm.request.body.raw : '';",
+              "const resolvedBody = pm.variables.replaceIn(rawBody);",
+              "const sig = CryptoJS.HmacSHA256(ts + '.' + resolvedBody, secret).toString(CryptoJS.enc.Hex);",
+              "pm.request.headers.upsert({ key: 'X-Signature', value: 't=' + ts + ',v1=' + sig });"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Bank ACH — Payout Settled",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider_event_id\": \"evt_ach_{{$guid}}\",\n  \"external_ref\": \"{{external_ref}}\",\n  \"rail_tx_id\": \"bnk_settled_{{$timestamp}}\",\n  \"type\": \"SETTLED\"\n}"
+            },
+            "url": {
+              "raw": "{{http_base_url}}/v1/webhooks/rails/bank_ach_primary",
+              "host": ["{{http_base_url}}"],
+              "path": ["v1", "webhooks", "rails", "bank_ach_primary"]
+            }
+          }
+        },
+        {
+          "name": "Bank ACH — Payout Failed (Triggers Compensation Saga)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider_event_id\": \"evt_ach_fail_{{$guid}}\",\n  \"external_ref\": \"{{external_ref}}\",\n  \"rail_tx_id\": \"bnk_ret_{{$timestamp}}\",\n  \"type\": \"FAILED\",\n  \"reason\": \"R01 Insufficient Funds / Return\"\n}"
+            },
+            "url": {
+              "raw": "{{http_base_url}}/v1/webhooks/rails/bank_ach_primary",
+              "host": ["{{http_base_url}}"],
+              "path": ["v1", "webhooks", "rails", "bank_ach_primary"]
+            }
+          }
+        },
+        {
+          "name": "Hosted Bank Page — Pay-In Confirmed (Credits User Account)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider_event_id\": \"evt_payin_{{$guid}}\",\n  \"external_ref\": \"{{payin_ref}}\",\n  \"rail_tx_id\": \"bnk_in_{{$timestamp}}\",\n  \"type\": \"PAYIN_CONFIRMED\"\n}"
+            },
+            "url": {
+              "raw": "{{http_base_url}}/v1/webhooks/rails/bank_hosted_eu_sepa",
+              "host": ["{{http_base_url}}"],
+              "path": ["v1", "webhooks", "rails", "bank_hosted_eu_sepa"]
+            }
+          }
+        },
+        {
+          "name": "Stablecoin USDC (Base) — On-Chain Finality Confirmed",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider_event_id\": \"evt_base_{{$guid}}\",\n  \"external_ref\": \"{{external_ref}}\",\n  \"rail_tx_id\": \"0xabc123def4567890abcdef1234567890\",\n  \"type\": \"SETTLED\"\n}"
+            },
+            "url": {
+              "raw": "{{http_base_url}}/v1/webhooks/rails/stable_usdc_base",
+              "host": ["{{http_base_url}}"],
+              "path": ["v1", "webhooks", "rails", "stable_usdc_base"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

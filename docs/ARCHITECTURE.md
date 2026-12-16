@@ -75,6 +75,7 @@ payments/
 │       ├── bank_mock.go              #   Concrete Strategy: Banking API + Hosted Bank Page
 │       ├── stablecoin_mock.go        #   Concrete Strategy: Stablecoin (USDC_BASE, USDC_SOL)
 │       └── server.go                 #   RailService gRPC server
+├── postman/                          # Postman collection (Ops + auto-signed HMAC webhooks), local env & gRPC guide
 ├── testing/
 │   └── perf/                         # Multi-profile gRPC load tester (`make perf`) + timestamped perf reports
 ├── .github/workflows/ci.yml          # Automated CI (buf lint/gen, go test -race, build, golangci-lint)

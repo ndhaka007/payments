@@ -51,9 +51,10 @@ This platform decouples **core accounting** from **external money movement**:
 
 ---
 
-## Documentation
+## Documentation & API Testing
 - [docs/TECH_SPEC_V1.md](docs/TECH_SPEC_V1.md) — **Version 1.0 Technical Specification** (architecture, double-entry ledger, schema, rail adapters, smart router, cross-border flows, best practices).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Strict SRP vertical-slice repo layout, 3-bucket table mental model, and LLD patterns.
+- [postman/README.md](postman/README.md) — Postman collection ([HTTP Ops & auto-signed HMAC webhooks](postman/payments_ops_and_webhooks.postman_collection.json)), [local environment](postman/local.postman_environment.json), and gRPC Server Reflection payloads.
 
 ---
 
